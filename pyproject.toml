@@ -13,6 +13,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+reporting = [
+    "matplotlib>=3.8",
+    "opencv-python-headless>=4.9",
+]
+ui = [
+    "streamlit>=1.35",
+    "plotly>=5.20",
+    "pandas>=2.0",
+]
 dev = [
     "pytest>=8.0",
     "mypy>=1.10",

@@ -1,0 +1,111 @@
+"""Tests for interactive Plotly figure builders and Streamlit app compilation."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import py_compile
+
+import plotly.graph_objects as go
+import pytest
+
+from eos_sim.core.config import SimConfig
+from eos_sim.core.models import FluidProperties, MachineConfig, Process, Recipe, SpinParams, Step
+from eos_sim.physics.runner import SimulationResult, run_simulation
+from eos_sim.ui.plots import (
+    build_film_heatmap_figure,
+    build_radial_profile_figure,
+    build_spin_dry_timeseries_figure,
+)
+
+UI_APP_PATH = Path(__file__).resolve().parent.parent / "eos_sim" / "ui" / "app.py"
+
+
+@pytest.fixture(scope="module")
+def ui_sample_result() -> SimulationResult:
+    recipe = Recipe(
+        name="ui_plot_test",
+        spin_dir="ccw",
+        processes=[
+            Process(
+                arm_id=1,
+                flow_rate_ml_min=1000.0,
+                total_duration_s=0.3,
+                spin_params=SpinParams(mode="Simple", rpm=300.0),
+                steps=[Step(pos=-40.0, speed=50.0), Step(pos=10.0, speed=50.0)],
+                fluid=FluidProperties.diw(),
+            ),
+            Process(
+                arm_id=0,
+                flow_rate_ml_min=0.0,
+                total_duration_s=0.6,
+                spin_params=SpinParams(mode="Simple", rpm=1200.0),
+                steps=[],
+                fluid=FluidProperties(
+                    name="FastDry",
+                    viscosity_mpa_s=1.0,
+                    surface_tension_mn_m=21.7,
+                    evaporation_rate_um_s=10.0,
+                ),
+            ),
+        ],
+    )
+    cfg = SimConfig(
+        grid_resolution=40,
+        output_fps=10.0,
+        keyframe_fps=10.0,
+        critical_dewetting_thickness_um=8.0,
+    )
+    return run_simulation(recipe, MachineConfig.eos(), cfg, initial_film_thickness_um=15.0)
+
+
+class TestPlotlyFigures:
+    def test_film_heatmap_figure_has_heatmap_wafer_outline_and_front(
+        self, ui_sample_result: SimulationResult
+    ) -> None:
+        kf = ui_sample_result.keyframes[0]
+        fig = build_film_heatmap_figure(kf, ui_sample_result.grid)
+        assert isinstance(fig, go.Figure)
+        assert len(fig.data) >= 2  # heatmap + wafer outline/nozzle
+        assert isinstance(fig.data[0], go.Heatmap)
+        assert "um" in (fig.data[0].hovertemplate or "")
+
+        # Verify another keyframe with partial wetting includes Dry-out Front trace
+        partial = next(
+            (k for k in ui_sample_result.keyframes if 0.0 < k.wet_coverage_pct < 100.0),
+            None,
+        )
+        if partial is not None:
+            fig_partial = build_film_heatmap_figure(partial, ui_sample_result.grid)
+            trace_names = [t.name for t in fig_partial.data]
+            assert "Dry-out Front" in trace_names
+
+    def test_radial_and_spin_dry_figures(self, ui_sample_result: SimulationResult) -> None:
+        rad_fig = build_radial_profile_figure(ui_sample_result.radial_film_thickness_um)
+        assert isinstance(rad_fig, go.Figure)
+        assert len(rad_fig.data) >= 2
+
+        ts_fig = build_spin_dry_timeseries_figure(ui_sample_result.time_series)
+        assert isinstance(ts_fig, go.Figure)
+        trace_names = [t.name for t in ts_fig.data]
+        assert "Wet Coverage (%)" in trace_names
+        assert "Dry-out Front Radius (mm)" in trace_names
+
+    def test_streamlit_app_compiles_and_renders_both_pages(
+        self, ui_sample_result: SimulationResult
+    ) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        assert UI_APP_PATH.exists()
+        py_compile.compile(str(UI_APP_PATH), doraise=True)
+
+        at = AppTest.from_file(str(UI_APP_PATH), default_timeout=30.0)
+        at.run()
+        assert not at.exception
+        assert len(at.header) >= 1 and "Recipe & Machine Editor" in at.header[0].value
+
+        # Switch sidebar workspace radio to Film & Spin-Dry Explorer with a populated result
+        at.session_state["latest_result"] = ui_sample_result
+        at.sidebar.radio[0].set_value("Film & Spin-Dry Explorer").run()
+        assert not at.exception
+        assert len(at.header) >= 1 and "Film & Spin-Dry Explorer" in at.header[0].value
+        assert len(at.slider) >= 1  # Time Scrubber slider rendered
