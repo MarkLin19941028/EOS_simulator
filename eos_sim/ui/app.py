@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import re
 import tempfile
+
+from typing import Literal
 
 import numpy as np
 import pandas as pd  # type: ignore[import-untyped]
@@ -20,20 +23,30 @@ from eos_sim.core.models import (
     Step,
 )
 from eos_sim.core.recipe_io import (
+    LoadedRecipeBundle,
     load_legacy_recipe,
     load_recipe_json,
     parse_legacy_recipe_text,
     save_recipe_json,
 )
 from eos_sim.physics.runner import SimulationResult
+from eos_sim.reporting.comparison import (
+    SUPPORTED_METRICS,
+    compare_simulation_results,
+    validate_grid_alignment,
+)
 from eos_sim.reporting.export import (
+    export_comparison_radial_csv,
+    export_comparison_summary_csv,
     export_radial_profile_csv,
     export_time_series_csv,
     render_film_summary_png,
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobStatus
 from eos_sim.ui.plots import (
+    build_diff_map_2d_figure,
     build_film_heatmap_figure,
+    build_multi_recipe_radial_figure,
     build_radial_profile_figure,
     build_spin_dry_timeseries_figure,
 )
@@ -98,6 +111,48 @@ def _init_session_state() -> None:
         st.session_state.exported_files = {}
     if "export_dir" not in st.session_state:
         st.session_state.export_dir = Path(tempfile.mkdtemp(prefix="eos_sim_ui_"))
+    if "simulation_library" not in st.session_state:
+        st.session_state.simulation_library = {}
+    if "por_recipe_name" not in st.session_state:
+        st.session_state.por_recipe_name = None
+    if "comparison_pending_jobs" not in st.session_state:
+        st.session_state.comparison_pending_jobs = {}
+    if "comparison_job_errors" not in st.session_state:
+        st.session_state.comparison_job_errors = []
+
+
+def _register_library_result(res: SimulationResult) -> str:
+    """Store a SimulationResult in the comparison library, disambiguating duplicate names."""
+    library: dict[str, SimulationResult] = st.session_state.simulation_library
+    base_name = res.recipe_name or "recipe"
+    unique_name = base_name
+    suffix = 2
+    while unique_name in library:
+        unique_name = f"{base_name} ({suffix})"
+        suffix += 1
+    stored = res if unique_name == res.recipe_name else replace(res, recipe_name=unique_name)
+    library[unique_name] = stored
+    if st.session_state.por_recipe_name is None:
+        st.session_state.por_recipe_name = unique_name
+    return unique_name
+
+
+def _parse_uploaded_recipe_bytes(
+    filename: str, raw_bytes: bytes, tmp_dir: Path
+) -> LoadedRecipeBundle:
+    """Parse an uploaded v2 JSON or legacy .txt/.csv recipe into a LoadedRecipeBundle."""
+    if filename.lower().endswith(".json"):
+        tmp_json = tmp_dir / f"uploaded_{_sanitize_filename(filename)}.json"
+        tmp_json.write_bytes(raw_bytes)
+        return load_recipe_json(tmp_json)
+    raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
+    fmt_fallback: Literal["txt", "csv"] = "csv" if filename.lower().endswith(".csv") else "txt"
+    return parse_legacy_recipe_text(
+        raw_text,
+        format_hint="auto",
+        name=Path(filename).stem,
+        fallback_fmt=fmt_fallback,
+    )
 
 
 def _sync_fluid_widget_keys(idx: int, fluid: FluidProperties) -> None:
@@ -118,20 +173,9 @@ def _render_recipe_editor_page() -> None:
         with col_a:
             uploaded = st.file_uploader("Upload Recipe File", type=["txt", "csv", "json"])
             if uploaded is not None and st.button("Apply Uploaded Recipe"):
-                raw_bytes = uploaded.getvalue()
-                if uploaded.name.lower().endswith(".json"):
-                    tmp_json = st.session_state.export_dir / "uploaded_recipe.json"
-                    tmp_json.write_bytes(raw_bytes)
-                    bundle = load_recipe_json(tmp_json)
-                else:
-                    raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
-                    fmt_fallback = "csv" if uploaded.name.lower().endswith(".csv") else "txt"
-                    bundle = parse_legacy_recipe_text(
-                        raw_text,
-                        format_hint="auto",
-                        name=Path(uploaded.name).stem,
-                        fallback_fmt=fmt_fallback,  # type: ignore[arg-type]
-                    )
+                bundle = _parse_uploaded_recipe_bytes(
+                    uploaded.name, uploaded.getvalue(), st.session_state.export_dir
+                )
                 _set_active_bundle(bundle.recipe, bundle.machine_config, bundle.sim_config)
                 st.success(f"Imported {uploaded.name}")
                 st.rerun()
@@ -513,6 +557,7 @@ def _render_film_explorer_page() -> None:
                 st.session_state.latest_video_path = snap.video_path
                 st.session_state.exported_result_key = None
                 st.session_state.active_job_id = None
+                _register_library_result(res)
                 st.rerun()
         elif snap.status == JobStatus.FAILED:
             st.session_state.last_job_error = f"Simulation job `{jid}` failed: {snap.error}"
@@ -633,6 +678,266 @@ def _render_film_explorer_page() -> None:
         st.video(str(st.session_state.latest_video_path))
 
 
+def _format_pct_delta(val: float) -> str:
+    if np.isnan(val):
+        return "N/A"
+    return f"{val:+.2f}%"
+
+
+def _render_por_comparison_page() -> None:
+    st.header("POR Relative Comparison & 2D Diff Dashboard")
+    mgr = get_job_manager()
+    recipe: Recipe = st.session_state.recipe
+    machine: MachineConfig = st.session_state.machine_config
+    cfg: SimConfig = st.session_state.sim_config
+
+    with st.expander("Run or Load Recipes into Comparison Library", expanded=True):
+        c_cur, c_up = st.columns([1.2, 2.0])
+        with c_cur:
+            if st.button("Run Current Editor Recipe & Add", type="primary"):
+                st.session_state.comparison_job_errors = []
+                jid = mgr.submit_simulation(
+                    recipe,
+                    machine,
+                    cfg,
+                    initial_film_thickness_um=float(st.session_state.initial_film_um),
+                    record_keyframes=False,
+                )
+                st.session_state.comparison_pending_jobs[jid] = recipe.name
+                st.rerun()
+        with c_up:
+            uploaded_list = st.file_uploader(
+                "Upload Candidate Recipes (.txt / .csv / .json) — uses active Tool & Grid",
+                type=["txt", "csv", "json"],
+                accept_multiple_files=True,
+                key="cmp_multi_uploader",
+            )
+            if uploaded_list and st.button("Run Uploaded Recipes (Background)"):
+                st.session_state.comparison_job_errors = []
+                for uf in uploaded_list:
+                    try:
+                        bundle = _parse_uploaded_recipe_bytes(
+                            uf.name, uf.getvalue(), st.session_state.export_dir
+                        )
+                        jid = mgr.submit_simulation(
+                            bundle.recipe,
+                            machine,
+                            cfg,
+                            initial_film_thickness_um=float(st.session_state.initial_film_um),
+                            record_keyframes=False,
+                        )
+                        st.session_state.comparison_pending_jobs[jid] = bundle.recipe.name
+                    except Exception as exc:  # noqa: BLE001
+                        st.session_state.comparison_job_errors.append(
+                            f"Failed to parse {uf.name}: {exc}"
+                        )
+                st.rerun()
+
+    @st.fragment(run_every="1s")
+    def _poll_comparison_jobs() -> None:
+        pending: dict[str, str] = st.session_state.comparison_pending_jobs
+        if not pending:
+            return
+        changed = False
+        for jid, r_name in list(pending.items()):
+            snap = mgr.get_status(jid)
+            if snap.status in (JobStatus.PENDING, JobStatus.RUNNING):
+                st.progress(
+                    snap.progress,
+                    text=f"Running `{r_name}` ({snap.status.value})",
+                )
+            elif snap.status == JobStatus.COMPLETED:
+                res = mgr.get_result(jid)
+                if res is not None:
+                    _register_library_result(res)
+                pending.pop(jid, None)
+                changed = True
+            elif snap.status in (JobStatus.FAILED, JobStatus.CANCELLED):
+                st.session_state.comparison_job_errors.append(
+                    f"Recipe `{r_name}` ({jid}) {snap.status.value}: {snap.error}"
+                )
+                pending.pop(jid, None)
+                changed = True
+        if changed:
+            st.rerun()
+
+    _poll_comparison_jobs()
+
+    for err_msg in st.session_state.comparison_job_errors:
+        st.error(err_msg)
+
+    library: dict[str, SimulationResult] = st.session_state.simulation_library
+    if not library:
+        st.info(
+            "No simulated recipes in library yet. Run the active editor recipe or upload "
+            "candidate recipes above (or run one in **Film & Spin-Dry Explorer**)."
+        )
+        return
+
+    lib_names = list(library.keys())
+    c_lib1, c_lib2, c_lib3 = st.columns([2.2, 1.0, 0.8])
+    with c_lib1:
+        st.caption(f"Loaded recipes ({len(lib_names)}): " + ", ".join(lib_names))
+    with c_lib2:
+        rem_target = st.selectbox(
+            "Remove Recipe",
+            options=lib_names,
+            label_visibility="collapsed",
+            key="cmp_remove_select",
+        )
+    with c_lib3:
+        if st.button("Remove", key="cmp_remove_btn"):
+            library.pop(rem_target, None)
+            if st.session_state.por_recipe_name == rem_target:
+                st.session_state.por_recipe_name = next(iter(library), None)
+            st.rerun()
+
+    st.divider()
+    ctrl1, ctrl2, ctrl3, ctrl4 = st.columns([1.4, 1.4, 0.8, 0.8])
+    default_por_idx = (
+        lib_names.index(st.session_state.por_recipe_name)
+        if st.session_state.por_recipe_name in lib_names
+        else 0
+    )
+    with ctrl1:
+        por_name = str(st.selectbox("POR Baseline Recipe", options=lib_names, index=default_por_idx))
+        st.session_state.por_recipe_name = por_name
+    with ctrl2:
+        metric_keys = list(SUPPORTED_METRICS.keys())
+        metric_key = str(
+            st.selectbox(
+                "Comparison Metric",
+                options=metric_keys,
+                format_func=lambda k: f"{SUPPORTED_METRICS[k].label} ({SUPPORTED_METRICS[k].unit})",
+            )
+        )
+    with ctrl3:
+        ee_mm = float(
+            st.number_input(
+                "Edge Exclusion (mm)",
+                min_value=0.0,
+                max_value=50.0,
+                value=float(cfg.edge_exclusion_mm),
+                step=0.5,
+                key="cmp_ee_mm",
+            )
+        )
+    with ctrl4:
+        interval_mm = float(
+            st.number_input(
+                "Radial Bin (mm)",
+                min_value=0.5,
+                max_value=25.0,
+                value=float(cfg.report_interval_mm),
+                step=0.5,
+                key="cmp_interval_mm",
+            )
+        )
+
+    por_result = library[por_name]
+    aligned_candidates: list[str] = []
+    mismatched_names: list[str] = []
+    for name, res in library.items():
+        if name == por_name:
+            continue
+        try:
+            validate_grid_alignment(por_result.grid, res.grid)
+            aligned_candidates.append(name)
+        except ValueError:
+            mismatched_names.append(name)
+
+    if mismatched_names:
+        st.warning(
+            "Excluded recipes with mismatched grid resolution or wafer radius relative to "
+            f"POR `{por_name}`: {', '.join(mismatched_names)}"
+        )
+
+    selected_cands = st.multiselect(
+        "Candidate Recipes to Compare",
+        options=aligned_candidates,
+        default=aligned_candidates,
+    )
+
+    results_for_report = [por_result] + [library[name] for name in selected_cands]
+    report = compare_simulation_results(
+        results_for_report,
+        por_name=por_name,
+        metric_key=metric_key,
+        edge_exclusion_mm=ee_mm,
+        interval_mm=interval_mm,
+    )
+
+    st.subheader("Uniformity & POR-Normalized Summary")
+    summary_df = pd.DataFrame(report.summary_rows())
+    st.dataframe(summary_df, use_container_width=True, hide_index=True)
+
+    st.subheader("Multi-Recipe 1D Radial Comparison")
+    rad_modes: dict[str, Literal["absolute", "normalized_to_por", "delta_pct", "diff"]] = {
+        "Absolute Values": "absolute",
+        "Normalized to POR (Ratio)": "normalized_to_por",
+        "Relative Delta vs POR (%)": "delta_pct",
+        "Difference (Candidate − POR)": "diff",
+    }
+    rad_mode_label = st.radio(
+        "1D Curve Mode",
+        options=list(rad_modes.keys()),
+        horizontal=True,
+    )
+    rad_fig = build_multi_recipe_radial_figure(
+        report,
+        mode=rad_modes[rad_mode_label],
+        selected_recipes=[por_name] + list(selected_cands),
+    )
+    st.plotly_chart(rad_fig, use_container_width=True)
+
+    st.subheader("2D Spatial Diff Map (Candidate − POR)")
+    diff_options = list(selected_cands) if selected_cands else [por_name]
+    diff_target = str(st.selectbox("Select Recipe for 2D Diff Map", options=diff_options))
+    diff_comp = report.get_candidate(diff_target)
+
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("Mean Δ vs POR", _format_pct_delta(diff_comp.mean_delta_pct))
+    m2.metric("Center Δ%", _format_pct_delta(diff_comp.center_delta_pct))
+    m3.metric("Middle Δ%", _format_pct_delta(diff_comp.middle_delta_pct))
+    m4.metric("Edge Δ%", _format_pct_delta(diff_comp.edge_delta_pct))
+    m5.metric(
+        "Δ NU%",
+        "N/A" if np.isnan(diff_comp.nu_pct_delta) else f"{diff_comp.nu_pct_delta:+.2f} pp",
+    )
+    m6.metric(
+        "2D Diff RMSE",
+        "N/A"
+        if np.isnan(diff_comp.diff_rmse)
+        else f"{diff_comp.diff_rmse:.3g} {report.metric_unit}",
+    )
+
+    st.plotly_chart(
+        build_diff_map_2d_figure(report, diff_target),
+        use_container_width=True,
+    )
+
+    st.divider()
+    out_dir: Path = st.session_state.export_dir
+    safe_por = _sanitize_filename(por_name)
+    sum_csv = export_comparison_summary_csv(out_dir / f"{safe_por}_comparison_summary.csv", report)
+    rad_csv = export_comparison_radial_csv(out_dir / f"{safe_por}_comparison_radial.csv", report)
+    dl1, dl2 = st.columns(2)
+    with dl1:
+        st.download_button(
+            "Download Comparison Summary CSV",
+            data=sum_csv.read_bytes(),
+            file_name=sum_csv.name,
+            mime="text/csv",
+        )
+    with dl2:
+        st.download_button(
+            "Download Radial Comparison CSV",
+            data=rad_csv.read_bytes(),
+            file_name=rad_csv.name,
+            mime="text/csv",
+        )
+
+
 def main() -> None:
     st.set_page_config(page_title="EOS Simulator v2", layout="wide")
     _init_session_state()
@@ -640,14 +945,20 @@ def main() -> None:
     st.sidebar.title("EOS Simulator v2")
     page = st.sidebar.radio(
         "Workspace",
-        options=["Recipe & Machine Editor", "Film & Spin-Dry Explorer"],
+        options=[
+            "Recipe & Machine Editor",
+            "Film & Spin-Dry Explorer",
+            "POR Comparison & 2D Diff",
+        ],
         index=0,
     )
 
     if page == "Recipe & Machine Editor":
         _render_recipe_editor_page()
-    else:
+    elif page == "Film & Spin-Dry Explorer":
         _render_film_explorer_page()
+    else:
+        _render_por_comparison_page()
 
 
 if __name__ == "__main__":

@@ -11,8 +11,11 @@ import pytest
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import FluidProperties, MachineConfig, Process, Recipe, SpinParams, Step
 from eos_sim.physics.runner import SimulationResult, run_simulation
+from eos_sim.reporting.comparison import compare_simulation_results
 from eos_sim.ui.plots import (
+    build_diff_map_2d_figure,
     build_film_heatmap_figure,
+    build_multi_recipe_radial_figure,
     build_radial_profile_figure,
     build_spin_dry_timeseries_figure,
 )
@@ -109,3 +112,68 @@ class TestPlotlyFigures:
         assert not at.exception
         assert len(at.header) >= 1 and "Film & Spin-Dry Explorer" in at.header[0].value
         assert len(at.slider) >= 1  # Time Scrubber slider rendered
+
+    def test_por_comparison_figures_and_streamlit_dashboard(
+        self, ui_sample_result: SimulationResult
+    ) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        cand_recipe = Recipe(
+            name="cand_fast_spin",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1000.0,
+                    total_duration_s=0.4,
+                    spin_params=SpinParams(mode="Simple", rpm=900.0),
+                    steps=[Step(pos=-40.0, speed=50.0), Step(pos=10.0, speed=50.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        cfg = SimConfig(
+            grid_resolution=40,
+            output_fps=10.0,
+            keyframe_fps=10.0,
+            critical_dewetting_thickness_um=8.0,
+        )
+        cand_result = run_simulation(
+            cand_recipe, MachineConfig.eos(), cfg, initial_film_thickness_um=15.0
+        )
+
+        report = compare_simulation_results(
+            [ui_sample_result, cand_result],
+            por_name=ui_sample_result.recipe_name,
+            metric_key="film_thickness_um",
+            edge_exclusion_mm=3.0,
+            interval_mm=5.0,
+        )
+
+        for mode in ("absolute", "normalized_to_por", "delta_pct", "diff"):
+            fig = build_multi_recipe_radial_figure(report, mode=mode)  # type: ignore[arg-type]
+            assert isinstance(fig, go.Figure)
+            assert len(fig.data) == 2
+            assert fig.data[0].name == f"{ui_sample_result.recipe_name} (POR)"
+
+        diff_fig = build_diff_map_2d_figure(report, cand_result.recipe_name)
+        assert isinstance(diff_fig, go.Figure)
+        assert isinstance(diff_fig.data[0], go.Heatmap)
+        trace_names = [t.name for t in diff_fig.data]
+        assert "Wafer Edge" in trace_names
+        assert any("Edge Exclusion" in (name or "") for name in trace_names)
+
+        at = AppTest.from_file(str(UI_APP_PATH), default_timeout=30.0)
+        at.run()
+        assert not at.exception
+
+        at.session_state["simulation_library"] = {
+            ui_sample_result.recipe_name: ui_sample_result,
+            cand_result.recipe_name: cand_result,
+        }
+        at.session_state["por_recipe_name"] = ui_sample_result.recipe_name
+        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff").run()
+        assert not at.exception
+        assert len(at.header) >= 1 and "POR Relative Comparison" in at.header[0].value
+        assert len(at.metric) >= 6
+        assert len(at.dataframe) >= 1

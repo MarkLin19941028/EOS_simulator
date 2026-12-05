@@ -9,6 +9,7 @@ import numpy as np
 
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.runner import SimulationResult
+from eos_sim.reporting.comparison import PORComparisonReport
 
 
 def export_radial_profile_csv(filepath: str | Path, result: SimulationResult) -> Path:
@@ -165,4 +166,56 @@ def render_film_summary_png(
 
     fig.tight_layout()
     canvas.print_png(str(path))
+    return path
+
+
+def export_comparison_summary_csv(
+    filepath: str | Path, report: PORComparisonReport
+) -> Path:
+    """Write per-recipe uniformity and POR-relative comparison summary to CSV."""
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    rows = report.summary_rows()
+    fieldnames = list(rows[0].keys())
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+    return path
+
+
+def export_comparison_radial_csv(
+    filepath: str | Path, report: PORComparisonReport
+) -> Path:
+    """Write radial profiles, POR-normalized ratios, and radial diffs to CSV."""
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    r_centers = report.por_radial_profile.r_centers_mm
+    header: list[str] = ["radius_mm"]
+    for comp in report.candidates:
+        header.extend(
+            [
+                f"{comp.recipe_name}_mean",
+                f"{comp.recipe_name}_norm_to_por",
+                f"{comp.recipe_name}_diff",
+            ]
+        )
+
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+        for idx, r_mm in enumerate(r_centers):
+            row: list[str] = [f"{float(r_mm):.4f}"]
+            for comp in report.candidates:
+                row.extend(
+                    [
+                        f"{float(comp.radial_profile.mean[idx]):.6g}",
+                        f"{float(comp.normalized_radial_to_por[idx]):.6g}",
+                        f"{float(comp.diff_radial_profile.mean[idx]):.6g}",
+                    ]
+                )
+            writer.writerow(row)
     return path

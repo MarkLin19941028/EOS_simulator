@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Callable, Literal, Sequence
 
 import numpy as np
 import plotly.graph_objects as go  # type: ignore[import-untyped]
@@ -10,6 +10,18 @@ import plotly.graph_objects as go  # type: ignore[import-untyped]
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.radial import RadialProfile, WaferGrid
 from eos_sim.physics.runner import FilmKeyframe, TimeSeriesDiagnostics
+from eos_sim.reporting.comparison import CandidateComparison, PORComparisonReport
+
+_PALETTE = (
+    "#ff7f0e",
+    "#2ca02c",
+    "#d62728",
+    "#9467bd",
+    "#8c564b",
+    "#e377c2",
+    "#17becf",
+    "#bcbd22",
+)
 
 
 def build_film_heatmap_figure(
@@ -222,5 +234,213 @@ def build_spin_dry_timeseries_figure(ts: TimeSeriesDiagnostics) -> go.Figure:
         height=380,
         margin={"l": 50, "r": 55, "t": 45, "b": 45},
         legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0.0},
+    )
+    return fig
+
+
+_RADIAL_MODE_SPECS: dict[
+    Literal["absolute", "normalized_to_por", "delta_pct", "diff"],
+    tuple[
+        Callable[[PORComparisonReport], str],
+        Callable[[PORComparisonReport], str],
+        float | None,
+        Callable[[CandidateComparison], np.ndarray],
+    ],
+] = {
+    "absolute": (
+        lambda r: f"1D Radial {r.metric_label} Comparison",
+        lambda r: f"{r.metric_label} ({r.metric_unit})",
+        None,
+        lambda c: c.radial_profile.mean,
+    ),
+    "normalized_to_por": (
+        lambda r: f"1D Radial {r.metric_label} — Normalized to POR ({r.por_name})",
+        lambda _r: "Normalized to POR (Ratio)",
+        1.0,
+        lambda c: c.normalized_radial_to_por,
+    ),
+    "delta_pct": (
+        lambda r: f"1D Radial {r.metric_label} — Relative Delta vs POR ({r.por_name})",
+        lambda _r: "Relative Delta vs POR (%)",
+        0.0,
+        lambda c: c.relative_radial_delta_pct,
+    ),
+    "diff": (
+        lambda r: f"1D Radial {r.metric_label} — Diff (Candidate - POR)",
+        lambda r: f"Difference vs POR ({r.metric_unit})",
+        0.0,
+        lambda c: c.diff_radial_profile.mean,
+    ),
+}
+
+
+def build_multi_recipe_radial_figure(
+    report: PORComparisonReport,
+    *,
+    mode: Literal["absolute", "normalized_to_por", "delta_pct", "diff"] = "absolute",
+    selected_recipes: Sequence[str] | None = None,
+) -> go.Figure:
+    """Build an interactive multi-recipe 1D radial comparison chart anchored to POR."""
+    spec = _RADIAL_MODE_SPECS.get(mode)
+    if spec is None:
+        raise ValueError(f"Unsupported radial comparison mode: {mode!r}")
+    title_fn, y_label_fn, baseline_y, y_getter = spec
+    title = title_fn(report)
+    y_label = y_label_fn(report)
+
+    selected_set = set(selected_recipes) if selected_recipes is not None else None
+    fig = go.Figure()
+
+    cand_color_idx = 0
+    for comp in report.candidates:
+        if selected_set is not None and (not comp.is_por) and (comp.recipe_name not in selected_set):
+            continue
+
+        y_vals = y_getter(comp)
+        r_vals = comp.radial_profile.r_centers_mm
+        valid = np.isfinite(y_vals)
+
+        if comp.is_por:
+            trace_name = f"{comp.recipe_name} (POR)"
+            line_style = {"color": "#111827", "width": 3.0}
+            marker_size = 5
+        else:
+            trace_name = comp.recipe_name
+            color = _PALETTE[cand_color_idx % len(_PALETTE)]
+            cand_color_idx += 1
+            line_style = {"color": color, "width": 2.2}
+            marker_size = 4
+
+        fig.add_trace(
+            go.Scatter(
+                x=r_vals[valid],
+                y=y_vals[valid],
+                mode="lines+markers",
+                line=line_style,
+                marker={"size": marker_size},
+                name=trace_name,
+                hovertemplate=(
+                    f"{trace_name}<br>r: %{{x:.1f}} mm<br>val: %{{y:.4g}}<extra></extra>"
+                ),
+            )
+        )
+
+    if baseline_y is not None:
+        fig.add_hline(
+            y=baseline_y,
+            line_dash="dash",
+            line_color="#6b7280",
+            line_width=1.3,
+        )
+
+    valid_r_mm = max(0.0, m_to_mm(report.grid.wafer_radius_m) - report.edge_exclusion_mm)
+    if valid_r_mm > 0.0:
+        for frac, label in ((1.0 / 3.0, "Middle"), (2.0 / 3.0, "Edge")):
+            fig.add_vline(
+                x=valid_r_mm * frac,
+                line_dash="dot",
+                line_color="rgba(107, 114, 128, 0.45)",
+                annotation_text=label,
+                annotation_position="top right",
+            )
+
+    fig.update_layout(
+        title=title,
+        xaxis_title="Radius (mm)",
+        yaxis_title=y_label,
+        height=420,
+        margin={"l": 55, "r": 25, "t": 55, "b": 45},
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0.0},
+    )
+    return fig
+
+
+def build_diff_map_2d_figure(
+    report: PORComparisonReport,
+    candidate_name: str,
+    *,
+    symmetric_scale: bool = True,
+    zmax_abs: float | None = None,
+) -> go.Figure:
+    """Build an interactive diverging 2D spatial diff heatmap (Candidate - POR)."""
+    comp = report.get_candidate(candidate_name)
+    grid = report.grid
+    r_mm = m_to_mm(grid.wafer_radius_m)
+    x_mm = grid.x_1d_mm
+    y_mm = grid.y_1d_mm
+
+    zmin: float | None = None
+    zmax: float | None = None
+    if zmax_abs is not None:
+        bound = max(1.0e-12, abs(float(zmax_abs)))
+        zmin, zmax = -bound, bound
+    elif symmetric_scale:
+        finite = comp.diff_map_2d[np.isfinite(comp.diff_map_2d)]
+        raw_max = float(np.max(np.abs(finite))) if finite.size > 0 else 0.0
+        bound = raw_max if raw_max > 0.0 else 1.0
+        zmin, zmax = -bound, bound
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Heatmap(
+            x=x_mm,
+            y=y_mm,
+            z=comp.diff_map_2d,
+            colorscale="RdBu_r",
+            zmid=0.0,
+            zmin=zmin,
+            zmax=zmax,
+            colorbar={"title": f"Diff ({report.metric_unit})"},
+            hovertemplate=(
+                "x: %{x:.1f} mm<br>y: %{y:.1f} mm<br>"
+                f"Δ ({report.metric_unit}): %{{z:+.4g}}<extra></extra>"
+            ),
+            name=f"{comp.recipe_name} - {report.por_name}",
+        )
+    )
+
+    theta = np.linspace(0.0, 2.0 * np.pi, 181)
+    fig.add_trace(
+        go.Scatter(
+            x=r_mm * np.cos(theta),
+            y=r_mm * np.sin(theta),
+            mode="lines",
+            line={"color": "rgba(100, 116, 139, 0.8)", "width": 1.5},
+            hoverinfo="skip",
+            name="Wafer Edge",
+        )
+    )
+
+    if report.edge_exclusion_mm > 0.0:
+        valid_r_mm = max(0.0, r_mm - report.edge_exclusion_mm)
+        fig.add_trace(
+            go.Scatter(
+                x=valid_r_mm * np.cos(theta),
+                y=valid_r_mm * np.sin(theta),
+                mode="lines",
+                line={"color": "rgba(234, 88, 12, 0.85)", "width": 1.5, "dash": "dash"},
+                hoverinfo="skip",
+                name=f"Edge Exclusion ({report.edge_exclusion_mm:.1f} mm)",
+            )
+        )
+
+    fig.update_layout(
+        title=(
+            f"2D Spatial Diff: {comp.recipe_name} − {report.por_name} "
+            f"({report.metric_label})"
+        ),
+        xaxis={
+            "title": "Wafer X (mm)",
+            "range": [-r_mm * 1.05, r_mm * 1.05],
+            "constrain": "domain",
+        },
+        yaxis={
+            "title": "Wafer Y (mm)",
+            "range": [-r_mm * 1.05, r_mm * 1.05],
+            "scaleanchor": "x",
+            "scaleratio": 1.0,
+        },
+        height=520,
+        margin={"l": 50, "r": 30, "t": 55, "b": 50},
     )
     return fig
