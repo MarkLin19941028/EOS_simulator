@@ -299,7 +299,29 @@ def _render_live_preview_section(
 ) -> None:
     """Render 60 FPS HTML5 live recipe simulation & Moving Pattern preview with exports."""
     st.divider()
-    st.subheader("Live Recipe Simulation & Moving Pattern")
+    st.markdown(
+        """
+        <style>
+        .st-key-btn_refresh_live_preview button {
+            background-color: #175d73 !important;
+            border-color: #4ce8ff !important;
+            color: #ffffff !important;
+        }
+        .st-key-btn_refresh_live_preview button:hover {
+            background-color: #1e7894 !important;
+            border-color: #4ce8ff !important;
+            color: #ffffff !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    h_title, h_btn, _ = st.columns([2.6, 1.0, 2.4], vertical_alignment="center")
+    with h_title:
+        st.subheader("Live Recipe Simulation & Moving Pattern")
+    with h_btn:
+        if st.button("Refresh Preview", key="btn_refresh_live_preview", type="primary"):
+            st.rerun()
 
     try:
         payload = build_live_preview_payload(recipe, machine, cfg)
@@ -327,10 +349,7 @@ def _render_live_preview_section(
         and csv_path.exists()
     )
 
-    b_ref, b_gen, b_png, b_csv = st.columns([1.0, 1.4, 1.3, 1.3])
-    with b_ref:
-        if st.button("Refresh Preview"):
-            st.rerun()
+    b_gen, b_png, b_csv = st.columns([1.4, 1.3, 1.3])
     with b_gen:
         if st.button("Generate Moving Pattern PNG & CSV"):
             out_dir: Path = st.session_state.export_dir

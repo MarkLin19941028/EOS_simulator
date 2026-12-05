@@ -627,7 +627,7 @@ class TestPlotlyFigures:
         assert len(frames["t"]) > 2
         for key in (
             "t", "proc", "state", "step", "pt", "pd", "rpm", "ang",
-            "arm", "spray", "flow", "evap", "cx", "cy", "wx", "wy",
+            "arm", "spray", "flow", "evap", "visc", "dens", "cx", "cy", "wx", "wy",
         ):
             assert key in frames
             assert len(frames[key]) == len(frames["t"])
@@ -636,9 +636,18 @@ class TestPlotlyFigures:
         assert "<canvas" in html
         assert 'id="chamberCanvas"' in html
         assert 'id="patternCanvas"' in html
-        assert 'id="btnModeSpray"' in html
-        assert 'id="btnModeFilm"' in html
-        assert "Show Thickness" in html
+        assert 'id="btnToggleFilm"' in html
+        assert ">Hide Film</button>" in html
+        assert "Live Recipe Simulation (Chamber Frame)" in html
+        assert "Lab Frame" not in html
+        assert ".seg-group" not in html
+        assert "spinSign" not in html
+        assert "pushSlider" not in html
+        assert "syncFilmToTime" in html
+        assert "FIXED_DT" in html
+        assert "Math.abs(ux) + Math.abs(uy)" not in html
+        assert "btnModeSpray" not in html
+        assert "stepParticles" not in html
         assert "requestAnimationFrame" in html
         assert "framePatEnd" in html
         assert "rgba(76, 232, 255, 0.18)" not in html
@@ -658,6 +667,10 @@ class TestPlotlyFigures:
         idx_live = subheaders.index("Live Recipe Simulation & Moving Pattern")
         idx_proc = next(i for i, s in enumerate(subheaders) if s.startswith("Processes ("))
         assert idx_tool < idx_live < idx_proc
+
+        ref_btn = next(b for b in at.button if b.label == "Refresh Preview")
+        assert ref_btn.key == "btn_refresh_live_preview"
+        assert ref_btn.proto.type == "primary"
 
         gen_btn = next(b for b in at.button if b.label == "Generate Moving Pattern PNG & CSV")
         gen_btn.click().run()

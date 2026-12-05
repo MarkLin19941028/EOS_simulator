@@ -1,4 +1,8 @@
-"""HTML5 Canvas 60 FPS live recipe simulation & Moving Pattern preview."""
+"""HTML5 Canvas 60 FPS live recipe simulation & Moving Pattern preview.
+
+Note: The embedded JS 2D film integrator is a lightweight UI visual preview only;
+authoritative SI-unit physics lives in ``eos_sim/physics/film_solver.py``.
+"""
 
 from __future__ import annotations
 
@@ -30,7 +34,7 @@ def build_live_preview_payload(
     if total_dur <= 0.0:
         times = [0.0]
     else:
-        dt = max(1.0 / max(1.0, float(fps)), total_dur / max(1, int(max_frames)))
+        dt = max(1.0 / max(1.0, float(fps)), total_dur / max(1, max_frames))
         times = []
         t_cur = 0.0
         while t_cur < total_dur - 1e-9:
@@ -50,6 +54,8 @@ def build_live_preview_payload(
     f_spray: list[int] = []
     f_flow: list[float] = []
     f_evap: list[float] = []
+    f_visc: list[float] = []
+    f_dens: list[float] = []
     f_cx: list[float | None] = []
     f_cy: list[float | None] = []
     f_wx: list[float | None] = []
@@ -69,18 +75,24 @@ def build_live_preview_payload(
             proc_elapsed = 0.0
 
         f_t.append(round(float(t), 3))
-        f_proc.append(int(st.process_index) + 1)
+        f_proc.append(st.process_index + 1)
         f_state.append(st.state.value)
         f_step.append(st.step_label or "")
         f_pt.append(round(float(proc_elapsed), 3))
         f_pd.append(round(float(proc_dur), 3))
         f_rpm.append(round(float(st.rpm), 2))
         f_ang.append(round(float(st.wafer_angle_rad), 4))
-        f_arm.append(int(st.active_arm_id))
+        f_arm.append(st.active_arm_id)
         f_spray.append(1 if st.is_spraying else 0)
         f_flow.append(round(float(st.flow_rate_ml_min), 1))
         f_evap.append(
             round(float(st.fluid.evaporation_rate_um_s), 3) if st.fluid is not None else 0.0
+        )
+        f_visc.append(
+            round(float(st.fluid.viscosity_mpa_s), 3) if st.fluid is not None else 1.0
+        )
+        f_dens.append(
+            round(float(st.fluid.density_kg_m3), 1) if st.fluid is not None else 998.0
         )
 
         if st.nozzle_pos_chamber_mm is not None:
@@ -127,6 +139,8 @@ def build_live_preview_payload(
             "spray": f_spray,
             "flow": f_flow,
             "evap": f_evap,
+            "visc": f_visc,
+            "dens": f_dens,
             "cx": f_cx,
             "cy": f_cy,
             "wx": f_wx,
@@ -145,7 +159,7 @@ def render_live_preview_html(
     n_frames = len(payload.get("frames", {}).get("t", []))
     max_idx = max(0, n_frames - 1)
     total_dur = float(payload.get("total_duration_s", 0.0))
-    height_px = max(240, int(canvas_height_px))
+    height_px = max(240, canvas_height_px)
 
     # Avoid double-brace escaping issues by substituting explicit placeholder tokens.
     template = """<!DOCTYPE html>
@@ -196,23 +210,6 @@ def render_live_preview_html(
     color: #ffffff;
   }
   .btn-primary:hover { background: #1e7894; }
-  .seg-group {
-    display: inline-flex;
-    align-items: center;
-  }
-  .seg-group .btn {
-    border-radius: 0;
-    margin-left: -1px;
-  }
-  .seg-group .btn:first-child {
-    border-top-left-radius: 6px;
-    border-bottom-left-radius: 6px;
-    margin-left: 0;
-  }
-  .seg-group .btn:last-child {
-    border-top-right-radius: 6px;
-    border-bottom-right-radius: 6px;
-  }
   .speed-lbl {
     min-width: 50px;
     text-align: center;
@@ -278,11 +275,7 @@ def render_live_preview_html(
   <div class="toolbar">
     <button id="btnPlay" class="btn btn-primary" type="button">Play</button>
     <button id="btnReset" class="btn" type="button">Reset</button>
-    <div class="seg-group" role="group" aria-label="Fluid Display Mode">
-      <button id="btnModeSpray" class="btn btn-primary" type="button">Show Spray</button>
-      <button id="btnModeFilm" class="btn" type="button">Show Thickness</button>
-      <button id="btnModeOff" class="btn" type="button">Off</button>
-    </div>
+    <button id="btnToggleFilm" class="btn btn-primary" type="button">Hide Film</button>
     <button id="btnSlower" class="btn" type="button">&lt;&lt;</button>
     <span id="speedLbl" class="speed-lbl">1x</span>
     <button id="btnFaster" class="btn" type="button">&gt;&gt;</button>
@@ -293,7 +286,7 @@ def render_live_preview_html(
   </div>
   <div class="canvases">
     <div class="panel">
-      <div class="panel-title">Live Recipe Simulation (Lab Frame)</div>
+      <div class="panel-title">Live Recipe Simulation (Chamber Frame)</div>
       <canvas id="chamberCanvas"></canvas>
     </div>
     <div class="panel">
@@ -312,23 +305,18 @@ def render_live_preview_html(
   const totalDur = Math.max(0, Number(DATA.total_duration_s || 0));
   const wafer = DATA.wafer || { radius_mm: 150, notch_depth_mm: 15, notch_half_width_mm: 7.5 };
   const arms = DATA.arms || [];
-  const spinSign = (DATA.spin_dir === "cw") ? -1 : 1;
 
   const SPEEDS = [0.25, 0.5, 1.0, 2.0, 4.0];
   let speedIdx = 2;
   let playing = false;
-  let viewMode = "spray"; // "spray" | "thickness" | "off"
+  let showFilm = true;
   let curTime = 0;
   let curIdx = 0;
   let lastRafTs = null;
-  let particles = [];
-  let sprayAcc = 0;
 
   const btnPlay = document.getElementById("btnPlay");
   const btnReset = document.getElementById("btnReset");
-  const btnModeSpray = document.getElementById("btnModeSpray");
-  const btnModeFilm = document.getElementById("btnModeFilm");
-  const btnModeOff = document.getElementById("btnModeOff");
+  const btnToggleFilm = document.getElementById("btnToggleFilm");
   const btnSlower = document.getElementById("btnSlower");
   const btnFaster = document.getElementById("btnFaster");
   const speedLbl = document.getElementById("speedLbl");
@@ -339,29 +327,29 @@ def render_live_preview_html(
   const ctxC = chamberCanvas.getContext("2d");
   const ctxP = patternCanvas.getContext("2d");
 
-  // 64x64 wafer-frame thin-film grid for fast real-time "Show Thickness" preview
-  const GN = 64;
+  // 56x56 wafer-frame deterministic thin-film grid with fixed timestep & checkpoint cache
+  const GN = 56;
+  const FIXED_DT = 0.015;
+  const CKPT_STRIDE = 20;
   const rWaferMm = Number(wafer.radius_mm || 150);
   const dxMm = (2 * rWaferMm) / GN;
   const filmH = new Float32Array(GN * GN);
   const filmTmp = new Float32Array(GN * GN);
   const filmMask = new Uint8Array(GN * GN);
-  const filmR = new Float32Array(GN * GN);
-  const filmUx = new Float32Array(GN * GN);
-  const filmUy = new Float32Array(GN * GN);
+  const filmX = new Float32Array(GN * GN);
+  const filmY = new Float32Array(GN * GN);
+  let simStepIdx = 0;
+  const checkpoints = new Map();
+  checkpoints.set(0, new Float32Array(GN * GN));
   for (let j = 0; j < GN; j++) {
     const wy = rWaferMm - ((j + 0.5) / GN) * (2 * rWaferMm);
     for (let i = 0; i < GN; i++) {
       const wx = -rWaferMm + ((i + 0.5) / GN) * (2 * rWaferMm);
       const cell = j * GN + i;
-      const r = Math.hypot(wx, wy);
-      filmR[cell] = r;
-      if (r <= rWaferMm) {
+      filmX[cell] = wx;
+      filmY[cell] = wy;
+      if (Math.hypot(wx, wy) <= rWaferMm) {
         filmMask[cell] = 1;
-        if (r > 1e-3) {
-          filmUx[cell] = wx / r;
-          filmUy[cell] = wy / r;
-        }
       }
     }
   }
@@ -420,7 +408,7 @@ def render_live_preview_html(
         const cx1 = Number(cx);
         const cy1 = Number(cy);
         const dAng = Math.abs(a1 - a0);
-        const subSteps = Math.max(1, Math.min(64, Math.ceil(dAng / 0.08)));
+        const subSteps = Math.max(1, Math.min(256, Math.ceil(dAng / 0.08)));
         for (let k = 1; k <= subSteps; k++) {
           const u = k / subSteps;
           const cxi = cx0 + (cx1 - cx0) * u;
@@ -490,7 +478,7 @@ def render_live_preview_html(
     if (N <= 0) {
       return {
         t: 0, proc: 1, state: "", step: "", pt: 0, pd: 0,
-        rpm: 0, ang: 0, arm: 0, spray: 0, flow: 0, evap: 0,
+        rpm: 0, ang: 0, arm: 0, spray: 0, flow: 0, evap: 0, visc: 1.0, dens: 998.0,
         cx: null, cy: null, wx: null, wy: null
       };
     }
@@ -516,6 +504,14 @@ def render_live_preview_html(
     const evap0 = Number((F.evap && F.evap[i0]) || 0);
     const evap1 = Number((F.evap && F.evap[i1]) || 0);
     const evap = sameProc ? (evap0 + (evap1 - evap0) * u) : evap0;
+
+    const visc0 = Number((F.visc && F.visc[i0]) || 1.0);
+    const visc1 = Number((F.visc && F.visc[i1]) || 1.0);
+    const visc = sameProc ? (visc0 + (visc1 - visc0) * u) : visc0;
+
+    const dens0 = Number((F.dens && F.dens[i0]) || 998.0);
+    const dens1 = Number((F.dens && F.dens[i1]) || 998.0);
+    const dens = sameProc ? (dens0 + (dens1 - dens0) * u) : dens0;
 
     const pt0 = Number(F.pt[i0] || 0);
     const pt1 = Number(F.pt[i1] || 0);
@@ -555,6 +551,8 @@ def render_live_preview_html(
       spray: Number(F.spray[i0] || 0),
       flow,
       evap,
+      visc,
+      dens,
       cx,
       cy,
       wx,
@@ -562,105 +560,124 @@ def render_live_preview_html(
     };
   }
 
-  function stepFilmSingle(dt, s) {
+  function advanceFixedStep(tStart, dt) {
     if (dt <= 0) return;
-    // Deposit Gaussian nozzle source in wafer frame
-    if (s.spray === 1 && s.wx !== null && s.wy !== null) {
+    const s = sampleAtTime(tStart + 0.5 * dt);
+    const omega = Math.abs(s.rpm) * 2 * Math.PI / 60;
+
+    // Sub-stamped continuous Gaussian deposition in wafer frame
+    if (s.spray === 1 && s.cx !== null) {
+      const depSubs = Math.max(1, Math.min(8, Math.ceil(omega * dt / 0.12)));
+      const subDepDt = dt / depSubs;
       const sigma = 1.55 * dxMm;
       const invTwoSig2 = 1.0 / (2.0 * sigma * sigma);
-      const flowFactor = Math.max(0.25, (s.flow || 1000) / 1000.0);
-      const amp = 140.0 * flowFactor * dt;
       const rCut = 3.0 * sigma;
-      const iMin = Math.max(0, Math.floor((s.wx - rCut + rWaferMm) / dxMm));
-      const iMax = Math.min(GN - 1, Math.ceil((s.wx + rCut + rWaferMm) / dxMm));
-      const jMin = Math.max(0, Math.floor((rWaferMm - (s.wy + rCut)) / dxMm));
-      const jMax = Math.min(GN - 1, Math.ceil((rWaferMm - (s.wy - rCut)) / dxMm));
-      for (let j = jMin; j <= jMax; j++) {
-        const wy = rWaferMm - ((j + 0.5) / GN) * (2 * rWaferMm);
-        const dy = wy - s.wy;
-        for (let i = iMin; i <= iMax; i++) {
-          const cell = j * GN + i;
-          if (!filmMask[cell]) continue;
-          const wx = -rWaferMm + ((i + 0.5) / GN) * (2 * rWaferMm);
-          const dx = wx - s.wx;
-          const d2 = dx * dx + dy * dy;
-          if (d2 <= rCut * rCut) {
-            filmH[cell] += amp * Math.exp(-d2 * invTwoSig2);
+      const rCut2 = rCut * rCut;
+
+      for (let ks = 0; ks < depSubs; ks++) {
+        const sd = sampleAtTime(tStart + (ks + 0.5) * subDepDt);
+        if (sd.spray !== 1 || sd.wx === null || sd.wy === null) continue;
+        const flowFactor = Math.max(0.25, (sd.flow || 1000) / 1000.0);
+        const amp = 150.0 * flowFactor * subDepDt;
+        const iMin = Math.max(0, Math.floor((sd.wx - rCut + rWaferMm) / dxMm));
+        const iMax = Math.min(GN - 1, Math.ceil((sd.wx + rCut + rWaferMm) / dxMm));
+        const jMin = Math.max(0, Math.floor((rWaferMm - (sd.wy + rCut)) / dxMm));
+        const jMax = Math.min(GN - 1, Math.ceil((rWaferMm - (sd.wy - rCut)) / dxMm));
+        for (let j = jMin; j <= jMax; j++) {
+          for (let i = iMin; i <= iMax; i++) {
+            const cell = j * GN + i;
+            if (!filmMask[cell]) continue;
+            const dx = filmX[cell] - sd.wx;
+            const dy = filmY[cell] - sd.wy;
+            const d2 = dx * dx + dy * dy;
+            if (d2 <= rCut2) {
+              filmH[cell] += amp * Math.exp(-d2 * invTwoSig2);
+            }
           }
         }
       }
     }
 
-    // Centrifugal radial advection + capillary smoothing + evaporation
-    const omega = Math.abs(s.rpm) * 2 * Math.PI / 60;
-    const spinScale = (omega * omega) * 0.00024 * (dt / dxMm) * 60;
-    const evapLoss = Math.max(0, s.evap || 0) * dt;
+    // Isotropic Cartesian face-flux finite-volume outflow: u_r ~ (rho / mu) * omega^2 * r * h^2
+    const fluidRatio = (Math.max(100.0, s.dens || 998.0) / 998.0) / Math.max(0.1, s.visc || 1.0);
+    const centCoeff = fluidRatio * (omega * omega) * 0.00025;
+    const maxRate = (1.15 * centCoeff * rWaferMm) / dxMm;
+    const nSub = Math.max(1, Math.min(120, Math.ceil((maxRate * dt) / 0.20)));
+    const subDt = dt / nSub;
+    const cflRatio = subDt / dxMm;
+    const diffAlpha = Math.min(0.12, 2.2 * subDt);
+    const evapLossSub = Math.max(0, s.evap || 0) * subDt;
+    const halfDx = 0.5 * dxMm;
 
-    for (let j = 0; j < GN; j++) {
-      for (let i = 0; i < GN; i++) {
-        const cell = j * GN + i;
-        if (!filmMask[cell]) {
-          filmTmp[cell] = 0;
-          continue;
+    for (let sub = 0; sub < nSub; sub++) {
+      for (let j = 0; j < GN; j++) {
+        for (let i = 0; i < GN; i++) {
+          const cell = j * GN + i;
+          if (!filmMask[cell]) {
+            filmTmp[cell] = 0;
+            continue;
+          }
+          const h = filmH[cell];
+          const hL = (i > 0 && filmMask[cell - 1]) ? filmH[cell - 1] : 0;
+          const hR = (i < GN - 1 && filmMask[cell + 1]) ? filmH[cell + 1] : 0;
+          const hU = (j > 0 && filmMask[cell - GN]) ? filmH[cell - GN] : 0;
+          const hD = (j < GN - 1 && filmMask[cell + GN]) ? filmH[cell + GN] : 0;
+
+          const x = filmX[cell];
+          const y = filmY[cell];
+          const xR = x + halfDx;
+          const xL = x - halfDx;
+          const yT = y + halfDx;
+          const yB = y - halfDx;
+
+          const hxR = (xR >= 0) ? h : hR;
+          const hxL = (xL >= 0) ? hL : h;
+          const hyT = (yT >= 0) ? h : hU;
+          const hyB = (yB >= 0) ? hD : h;
+
+          const qR = centCoeff * xR * (hxR * (hxR * hxR) / (100.0 + hxR * hxR));
+          const qL = centCoeff * xL * (hxL * (hxL * hxL) / (100.0 + hxL * hxL));
+          const qT = centCoeff * yT * (hyT * (hyT * hyT) / (100.0 + hyT * hyT));
+          const qB = centCoeff * yB * (hyB * (hyB * hyB) / (100.0 + hyB * hyB));
+
+          const divFlux = ((qR - qL) + (qT - qB)) * cflRatio;
+          const diffTerm = diffAlpha * (hL + hR + hU + hD - 4 * h);
+          const hNext = h - divFlux + diffTerm - evapLossSub;
+          filmTmp[cell] = hNext > 1e-4 ? Math.min(120.0, hNext) : 0;
         }
-        const h = filmH[cell];
-        const hL = (i > 0 && filmMask[cell - 1]) ? filmH[cell - 1] : 0;
-        const hR = (i < GN - 1 && filmMask[cell + 1]) ? filmH[cell + 1] : 0;
-        const hU = (j > 0 && filmMask[cell - GN]) ? filmH[cell - GN] : 0;
-        const hD = (j < GN - 1 && filmMask[cell + GN]) ? filmH[cell + GN] : 0;
+      }
+      filmH.set(filmTmp);
+    }
+  }
 
-        // Smooth capillary diffusion
-        let hNext = h + 0.06 * (hL + hR + hU + hD - 4 * h);
+  function syncFilmToTime(tTarget) {
+    const targetStep = Math.round(Math.max(0, tTarget) / FIXED_DT);
+    if (targetStep === simStepIdx) return;
 
-        // Outward centrifugal flux balance (bounded CFL <= 0.4)
-        const rNorm = filmR[cell] / rWaferMm;
-        const mob = (h * h) / (100.0 + h * h);
-        const cOut = Math.min(0.4, spinScale * rNorm * mob);
-        const ux = filmUx[cell];
-        const uy = filmUy[cell];
-        const outFrac = cOut * (Math.abs(ux) + Math.abs(uy));
-
-        let inFlux = 0;
-        if (ux >= 0 && i > 0 && filmMask[cell - 1]) {
-          const cN = Math.min(0.4, spinScale * (filmR[cell - 1] / rWaferMm) * ((hL * hL) / (100.0 + hL * hL)));
-          inFlux += cN * Math.max(0, filmUx[cell - 1]) * hL;
-        } else if (ux < 0 && i < GN - 1 && filmMask[cell + 1]) {
-          const cN = Math.min(0.4, spinScale * (filmR[cell + 1] / rWaferMm) * ((hR * hR) / (100.0 + hR * hR)));
-          inFlux += cN * Math.max(0, -filmUx[cell + 1]) * hR;
+    if (targetStep < simStepIdx || targetStep > simStepIdx + CKPT_STRIDE) {
+      let bestStep = 0;
+      let bestData = checkpoints.get(0);
+      checkpoints.forEach((buf, step) => {
+        if (step <= targetStep && step > bestStep) {
+          bestStep = step;
+          bestData = buf;
         }
-        // Note: row j decreases upward (wy increases upward), so uy > 0 flows toward j - 1
-        if (uy >= 0 && j < GN - 1 && filmMask[cell + GN]) {
-          const cN = Math.min(0.4, spinScale * (filmR[cell + GN] / rWaferMm) * ((hD * hD) / (100.0 + hD * hD)));
-          inFlux += cN * Math.max(0, filmUy[cell + GN]) * hD;
-        } else if (uy < 0 && j > 0 && filmMask[cell - GN]) {
-          const cN = Math.min(0.4, spinScale * (filmR[cell - GN] / rWaferMm) * ((hU * hU) / (100.0 + hU * hU)));
-          inFlux += cN * Math.max(0, -filmUy[cell - GN]) * hU;
-        }
-
-        hNext = hNext - Math.min(0.85, outFrac) * h + inFlux - evapLoss;
-        filmTmp[cell] = hNext > 1e-4 ? Math.min(120.0, hNext) : 0;
+      });
+      if (bestData) {
+        filmH.set(bestData);
+        simStepIdx = bestStep;
+      } else {
+        filmH.fill(0);
+        simStepIdx = 0;
       }
     }
-    filmH.set(filmTmp);
-  }
 
-  function stepFilm(tPrev, tNow) {
-    const dtTotal = Math.max(0, tNow - tPrev);
-    if (dtTotal <= 0) return;
-    const nSub = Math.min(8, Math.max(1, Math.ceil(dtTotal / 0.025)));
-    const subDt = dtTotal / nSub;
-    for (let k = 0; k < nSub; k++) {
-      stepFilmSingle(subDt, sampleAtTime(tPrev + (k + 0.5) * subDt));
-    }
-  }
-
-  function rebuildFilmToTime(tTarget) {
-    filmH.fill(0);
-    if (tTarget <= 0) return;
-    const steps = Math.min(140, Math.max(1, Math.ceil(tTarget / 0.08)));
-    const dtStep = tTarget / steps;
-    for (let k = 0; k < steps; k++) {
-      stepFilmSingle(dtStep, sampleAtTime((k + 0.5) * dtStep));
+    while (simStepIdx < targetStep) {
+      advanceFixedStep(simStepIdx * FIXED_DT, FIXED_DT);
+      simStepIdx++;
+      if (simStepIdx % CKPT_STRIDE === 0 && !checkpoints.has(simStepIdx)) {
+        checkpoints.set(simStepIdx, new Float32Array(filmH));
+      }
     }
   }
 
@@ -729,8 +746,8 @@ def render_live_preview_html(
     ctxC.fillStyle = "#23252a";
     ctxC.fill();
 
-    // Real-time 2D liquid film thickness overlay when viewMode === "thickness"
-    if (viewMode === "thickness") {
+    // Real-time 2D liquid film thickness overlay when showFilm is enabled
+    if (showFilm) {
       const pxData = filmImg.data;
       const vmax = 35.0;
       for (let cell = 0; cell < GN * GN; cell++) {
@@ -779,18 +796,6 @@ def render_live_preview_html(
       Number(wafer.notch_half_width_mm || 7.5),
       ang
     );
-
-    // Smooth RPM-invariant spray droplets when viewMode === "spray"
-    if (viewMode === "spray" && particles.length > 0) {
-      for (let i = 0; i < particles.length; i++) {
-        const p = particles[i];
-        const alpha = Math.max(0.08, Math.min(0.68, p.life));
-        ctxC.beginPath();
-        ctxC.arc(vp.toX(p.x), vp.toY(p.y), 3.4 * dpr, 0, 2 * Math.PI);
-        ctxC.fillStyle = `rgba(120, 195, 255, ${alpha.toFixed(2)})`;
-        ctxC.fill();
-      }
-    }
 
     // All 3 Dispense Arms
     const activeArm = s.arm;
@@ -862,12 +867,13 @@ def render_live_preview_html(
     ctx.stroke();
   }
 
-  function drawPatternFrame(idx) {
+  function drawPatternFrame(idx, tOverride) {
     const { w, h, dpr } = syncCanvasSize(patternCanvas);
     ctxP.clearRect(0, 0, w, h);
     ctxP.fillStyle = "#050608";
     ctxP.fillRect(0, 0, w, h);
 
+    const s = sampleAtTime(tOverride !== undefined ? tOverride : Number(times[idx] || 0));
     const vp = makeViewport(w, h, -175, 175, -175, 175, 14 * dpr);
     const rMm = Number(wafer.radius_mm || 150);
     const ox = vp.toX(0);
@@ -913,11 +919,47 @@ def render_live_preview_html(
     // Live trajectory accumulated up to idx (no full-trajectory background underlay)
     if (N > 0) {
       drawTrajectory(ctxP, vp, idx, "#4ce8ff", 1.9 * dpr);
+      if (
+        s.spray === 1 &&
+        s.cx !== null &&
+        s.cy !== null &&
+        Number(F.spray[idx] || 0) === 1 &&
+        F.cx[idx] !== null &&
+        F.cy[idx] !== null &&
+        s.t > Number(times[idx] || 0) + 1e-6
+      ) {
+        const a0 = Number(F.ang[idx] || 0);
+        const a1 = s.ang;
+        const cx0 = Number(F.cx[idx]);
+        const cy0 = Number(F.cy[idx]);
+        const cx1 = Number(s.cx);
+        const cy1 = Number(s.cy);
+        const dAng = Math.abs(a1 - a0);
+        const tailSubs = Math.max(1, Math.min(64, Math.ceil(dAng / 0.08)));
+        ctxP.strokeStyle = "#4ce8ff";
+        ctxP.lineWidth = 1.9 * dpr;
+        ctxP.lineJoin = "round";
+        ctxP.lineCap = "round";
+        ctxP.beginPath();
+        const cos0 = Math.cos(a0);
+        const sin0 = Math.sin(a0);
+        ctxP.moveTo(vp.toX(cx0 * cos0 + cy0 * sin0), vp.toY(-cx0 * sin0 + cy0 * cos0));
+        for (let k = 1; k <= tailSubs; k++) {
+          const u = k / tailSubs;
+          const cxi = cx0 + (cx1 - cx0) * u;
+          const cyi = cy0 + (cy1 - cy0) * u;
+          const ai = a0 + (a1 - a0) * u;
+          const cA = Math.cos(ai);
+          const sA = Math.sin(ai);
+          ctxP.lineTo(vp.toX(cxi * cA + cyi * sA), vp.toY(-cxi * sA + cyi * cA));
+        }
+        ctxP.stroke();
+      }
     }
 
-    const wxVal = F.wx[idx];
-    const wyVal = F.wy[idx];
-    const isSpraying = Number(F.spray[idx] || 0) === 1;
+    const wxVal = s.wx;
+    const wyVal = s.wy;
+    const isSpraying = (s.spray === 1);
     let rNozText = "N/A";
     if (wxVal !== null && wyVal !== null) {
       const wx = Number(wxVal);
@@ -946,98 +988,7 @@ def render_live_preview_html(
     const tVal = (tOverride !== undefined) ? tOverride : Number(times[curIdx] || 0);
     timeReadout.textContent = `${tVal.toFixed(2)}s / ${totalDur.toFixed(2)}s`;
     drawChamberFrame(curIdx, tVal);
-    drawPatternFrame(curIdx);
-  }
-
-  function advectParticle(p, dt, omegaEff, vRad) {
-    if (dt <= 0) return;
-    const nSub = Math.max(1, Math.min(12, Math.ceil(Math.abs(omegaEff) * dt / 0.12)));
-    const subDt = dt / nSub;
-    const dTheta = omegaEff * subDt;
-    const cT = Math.cos(dTheta);
-    const sT = Math.sin(dTheta);
-    for (let k = 0; k < nSub; k++) {
-      const xr = p.x * cT - p.y * sT;
-      const yr = p.x * sT + p.y * cT;
-      const r = Math.hypot(xr, yr);
-      if (r > 0.2) {
-        p.x = xr + (xr / r) * vRad * subDt;
-        p.y = yr + (yr / r) * vRad * subDt;
-      } else {
-        p.x = xr + Math.cos(p.a0) * vRad * subDt;
-        p.y = yr + Math.sin(p.a0) * vRad * subDt;
-      }
-    }
-    p.life -= dt * 0.85;
-  }
-
-  function stepParticles(tPrev, tNow) {
-    if (viewMode !== "spray") {
-      particles = [];
-      sprayAcc = 0;
-      return;
-    }
-    const dtSim = Math.max(0, tNow - tPrev);
-    if (dtSim <= 0) return;
-
-    const rLimit = Number(wafer.radius_mm || 150) * 1.08;
-    const sMid = sampleAtTime(0.5 * (tPrev + tNow));
-    const omegaMid = spinSign * sMid.rpm * 2 * Math.PI / 60 * 0.45;
-    const vRadMid = 48 + 0.14 * Math.abs(sMid.rpm);
-
-    // Advance existing particles smoothly across dtSim
-    const next = [];
-    for (let i = 0; i < particles.length; i++) {
-      const p = particles[i];
-      advectParticle(p, dtSim, omegaMid, vRadMid);
-      if (p.life > 0.05 && Math.hypot(p.x, p.y) <= rLimit && next.length < 320) {
-        next.push(p);
-      }
-    }
-
-    // Spawn new particles evenly across [tPrev, tNow] so spacing stays natural at any RPM
-    if (sMid.spray === 1 && sMid.cx !== null && sMid.cy !== null) {
-      const rate = 65.0 + 0.06 * Math.abs(sMid.rpm);
-      sprayAcc += dtSim * rate;
-      const toSpawn = Math.floor(sprayAcc);
-      sprayAcc -= toSpawn;
-      for (let k = 0; k < toSpawn; k++) {
-        const u = (k + 0.5) / Math.max(1, toSpawn);
-        const tSpawn = tPrev + u * dtSim;
-        const remDt = (1.0 - u) * dtSim;
-        const sp = sampleAtTime(tSpawn);
-        if (sp.spray === 1 && sp.cx !== null && sp.cy !== null) {
-          const p = {
-            x: sp.cx + (Math.random() - 0.5) * 1.4,
-            y: sp.cy + (Math.random() - 0.5) * 1.4,
-            a0: Math.random() * 2 * Math.PI,
-            life: 0.78
-          };
-          const omSp = spinSign * sp.rpm * 2 * Math.PI / 60 * 0.45;
-          const vrSp = 48 + 0.14 * Math.abs(sp.rpm);
-          advectParticle(p, remDt, omSp, vrSp);
-          if (p.life > 0.05 && Math.hypot(p.x, p.y) <= rLimit && next.length < 320) {
-            next.push(p);
-          }
-        }
-      }
-    }
-    particles = next;
-  }
-
-  function setViewMode(mode) {
-    viewMode = mode;
-    btnModeSpray.classList.toggle("btn-primary", mode === "spray");
-    btnModeFilm.classList.toggle("btn-primary", mode === "thickness");
-    btnModeOff.classList.toggle("btn-primary", mode === "off");
-    if (mode !== "spray") {
-      particles = [];
-      sprayAcc = 0;
-    }
-    if (mode === "thickness") {
-      rebuildFilmToTime(curTime);
-    }
-    updateUI(curIdx, curTime);
+    drawPatternFrame(curIdx, tVal);
   }
 
   function tick(ts) {
@@ -1050,13 +1001,10 @@ def render_live_preview_html(
     lastRafTs = ts;
 
     const dtSim = dtReal * SPEEDS[speedIdx];
-    const prevTime = curTime;
     curTime = Math.min(totalDur, curTime + dtSim);
 
-    if (viewMode === "spray") {
-      stepParticles(prevTime, curTime);
-    } else if (viewMode === "thickness") {
-      stepFilm(prevTime, curTime);
+    if (showFilm) {
+      syncFilmToTime(curTime);
     }
 
     const idx = timeToIndex(curTime);
@@ -1079,9 +1027,11 @@ def render_live_preview_html(
     } else {
       if (curTime >= totalDur - 1e-4) {
         curTime = 0;
-        particles = [];
-        sprayAcc = 0;
+        simStepIdx = 0;
         filmH.fill(0);
+      }
+      if (showFilm) {
+        syncFilmToTime(curTime);
       }
       playing = true;
       btnPlay.textContent = "Pause";
@@ -1094,15 +1044,20 @@ def render_live_preview_html(
     playing = false;
     btnPlay.textContent = "Play";
     curTime = 0;
-    particles = [];
-    sprayAcc = 0;
+    simStepIdx = 0;
     filmH.fill(0);
     updateUI(0, 0);
   });
 
-  btnModeSpray.addEventListener("click", function() { setViewMode("spray"); });
-  btnModeFilm.addEventListener("click", function() { setViewMode("thickness"); });
-  btnModeOff.addEventListener("click", function() { setViewMode("off"); });
+  btnToggleFilm.addEventListener("click", function() {
+    showFilm = !showFilm;
+    btnToggleFilm.textContent = showFilm ? "Hide Film" : "Show Film";
+    btnToggleFilm.classList.toggle("btn-primary", showFilm);
+    if (showFilm) {
+      syncFilmToTime(curTime);
+    }
+    updateUI(curIdx, curTime);
+  });
 
   btnSlower.addEventListener("click", function() {
     speedIdx = Math.max(0, speedIdx - 1);
@@ -1119,10 +1074,8 @@ def render_live_preview_html(
     btnPlay.textContent = "Play";
     const idx = Math.max(0, Math.min(N - 1, Number(scrubber.value || 0)));
     curTime = Number(times[idx] || 0);
-    particles = [];
-    sprayAcc = 0;
-    if (viewMode === "thickness") {
-      rebuildFilmToTime(curTime);
+    if (showFilm) {
+      syncFilmToTime(curTime);
     }
     updateUI(idx, curTime);
   });
