@@ -513,3 +513,65 @@ class TestPlotlyFigures:
         assert not at.exception
         updated_cfg: SimConfig = at.session_state["sim_config"]
         assert updated_cfg.etching_tau_s == pytest.approx(cal_res.best_params["etching_tau_s"])
+
+
+    def test_batch_export_console_streamlit_page(self, tmp_path: Path) -> None:
+        from streamlit.testing.v1 import AppTest
+        from eos_sim.reporting import BatchExportOptions, BatchRecipeInput, run_batch_export
+
+        r1 = Recipe(
+            name="Batch_POR",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1200.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=400.0),
+                    steps=[Step(pos=-40.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        r2 = Recipe(
+            name="Batch_Cand",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1200.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=900.0),
+                    steps=[Step(pos=-40.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        cfg = SimConfig(grid_resolution=30, output_fps=10.0, keyframe_fps=10.0)
+        report = run_batch_export(
+            [r1, r2],
+            tmp_path / "ui_batch",
+            machine_config=MachineConfig.eos(),
+            sim_config=cfg,
+            options=BatchExportOptions(
+                include_film=True,
+                include_moving_pattern=True,
+                por_recipe_name="Batch_POR",
+                max_workers=1,
+            ),
+        )
+
+        at = AppTest.from_file(str(UI_APP_PATH), default_timeout=30.0)
+        at.run()
+        assert not at.exception
+
+        at.session_state["batch_queue"] = [
+            BatchRecipeInput(name="Batch_POR", recipe=r1),
+            BatchRecipeInput(name="Batch_Cand", recipe=r2),
+        ]
+        at.session_state["batch_report"] = report
+        at.sidebar.radio[0].set_value("Batch Export Console").run()
+        assert not at.exception
+        assert len(at.header) >= 1 and "Batch Export Console" in at.header[0].value
+        assert len(at.metric) >= 4
+        assert len(at.dataframe) >= 2

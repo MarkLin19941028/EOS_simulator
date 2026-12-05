@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import io
 from pathlib import Path
-import re
 import tempfile
-
 from typing import Literal
+import zipfile
 
 import numpy as np
 import pandas as pd  # type: ignore[import-untyped]
@@ -48,6 +48,13 @@ from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.pre import PREResult
 from eos_sim.physics.runner import SimulationResult
+from eos_sim.reporting.batch import (
+    BatchExportOptions,
+    BatchExportReport,
+    BatchJobManager,
+    BatchJobStatus,
+    BatchRecipeInput,
+)
 from eos_sim.reporting.comparison import (
     SUPPORTED_METRICS,
     available_metrics_for_results,
@@ -103,9 +110,16 @@ def get_calibration_manager() -> CalibrationJobManager:
     return CalibrationJobManager()
 
 
+@st.cache_resource
+def get_batch_manager() -> BatchJobManager:
+    """Persistent background batch export manager surviving Streamlit reruns."""
+    return BatchJobManager()
+
+
 def _sanitize_filename(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip()).strip("_")
-    return cleaned or "simulation"
+    from eos_sim.reporting.batch import sanitize_output_name
+
+    return sanitize_output_name(name)
 
 
 def _default_bundle() -> tuple[Recipe, MachineConfig, SimConfig]:
@@ -208,6 +222,14 @@ def _init_session_state() -> None:
         st.session_state.cal_sensitivity_report = None
     if "cal_error" not in st.session_state:
         st.session_state.cal_error = None
+    if "batch_queue" not in st.session_state:
+        st.session_state.batch_queue = []
+    if "batch_job_id" not in st.session_state:
+        st.session_state.batch_job_id = None
+    if "batch_report" not in st.session_state:
+        st.session_state.batch_report = None
+    if "batch_error" not in st.session_state:
+        st.session_state.batch_error = None
 
 
 def _register_library_result(res: SimulationResult) -> str:
@@ -2350,6 +2372,273 @@ def _render_autotuner_page() -> None:
             )
 
 
+def _build_batch_zip_bytes(report: BatchExportReport) -> bytes:
+    """Package all exported batch artifacts and POR comparison CSVs into an in-memory ZIP."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for outcome in report.outcomes:
+            for path in outcome.output_files.values():
+                if path.exists():
+                    zf.write(path, arcname=f"{outcome.recipe_name}/{path.name}")
+        for path in report.comparison_files.values():
+            if path.exists():
+                zf.write(path, arcname=f"por_comparison/{path.name}")
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def _render_batch_export_page() -> None:
+    st.header("Multi-Core Batch Export Console")
+    st.caption(
+        "Execute multiple recipes in parallel via ProcessPoolExecutor with per-recipe error "
+        "isolation, mid-run cancellation, streaming MP4 output, and automatic POR comparison."
+    )
+
+    cfg: SimConfig = st.session_state.sim_config
+    recipe: Recipe = st.session_state.recipe
+    machine: MachineConfig = st.session_state.machine_config
+    initial_film_um = float(st.session_state.initial_film_um)
+    batch_mgr = get_batch_manager()
+    queue: list[BatchRecipeInput] = st.session_state.batch_queue
+
+    # 1. Queue Recipes
+    st.subheader("1. Batch Recipe Queue")
+    up_files = st.file_uploader(
+        "Upload Recipe Files (.json, .txt, .csv)",
+        type=["json", "txt", "csv"],
+        accept_multiple_files=True,
+        key="batch_uploader",
+    )
+    q1, q2, q3, q4 = st.columns(4)
+    with q1:
+        if st.button("Add Uploaded Recipes", disabled=not up_files):
+            tmp_in = st.session_state.export_dir / "batch_inputs"
+            tmp_in.mkdir(parents=True, exist_ok=True)
+            added = 0
+            for uf in up_files or []:
+                dst = tmp_in / f"{len(queue) + added + 1}_{_sanitize_filename(uf.name)}"
+                dst.write_bytes(uf.getvalue())
+                queue.append(BatchRecipeInput(name=Path(uf.name).stem, recipe_path=dst))
+                added += 1
+            st.success(f"Added {added} uploaded recipe(s) to queue.")
+            st.rerun()
+    with q2:
+        if st.button("Add Active Editor Recipe"):
+            queue.append(
+                BatchRecipeInput(
+                    name=recipe.name or f"active_{len(queue) + 1}",
+                    recipe=recipe,
+                    machine_config=machine,
+                    sim_config=cfg,
+                )
+            )
+            st.rerun()
+    with q3:
+        if _REPO_POR_PATH.exists() and st.button("Add POR.txt"):
+            queue.append(BatchRecipeInput(name="POR", recipe_path=_REPO_POR_PATH))
+            st.rerun()
+    with q4:
+        if st.button("Clear Queue", disabled=not queue):
+            st.session_state.batch_queue = []
+            st.rerun()
+
+    if queue:
+        q_rows = [
+            {
+                "#": idx + 1,
+                "Recipe Name": item.name,
+                "Source": str(item.recipe_path.name) if item.recipe_path else "Active Editor",
+            }
+            for idx, item in enumerate(queue)
+        ]
+        st.dataframe(pd.DataFrame(q_rows), use_container_width=True, hide_index=True)
+        rm1, rm2 = st.columns([2, 1])
+        with rm1:
+            rem_idx = int(
+                st.selectbox(
+                    "Remove Queued Recipe",
+                    options=list(range(len(queue))),
+                    format_func=lambda i: f"#{i + 1}: {queue[i].name}",
+                    key="batch_rm_idx",
+                )
+            )
+        with rm2:
+            if st.button("Remove Selected"):
+                queue.pop(rem_idx)
+                st.rerun()
+    else:
+        st.info("Queue is empty. Upload recipes or add the Active Editor Recipe / POR.txt above.")
+
+    st.divider()
+
+    # 2. Export Options & Parallelism
+    st.subheader("2. Export Modules & Multi-Core Options")
+    m1, m2, m3 = st.columns(3)
+    with m1:
+        inc_film = st.checkbox("Film & Spin-Dry (CSV + PNG)", value=True, key="batch_film")
+        inc_etching = st.checkbox("Etching Amount (CSV + PNG)", value=True, key="batch_etch")
+    with m2:
+        inc_pre = st.checkbox("PRE & Defect Map (CSV + PNG)", value=False, key="batch_pre")
+        inc_charging = st.checkbox("Charging (KPFM) (CSV + PNG)", value=False, key="batch_chg")
+    with m3:
+        inc_mp = st.checkbox("Moving Pattern (CSV + PNG)", value=True, key="batch_mp")
+        inc_video = st.checkbox("Streaming MP4 Video", value=False, key="batch_vid")
+
+    o1, o2, o3, o4 = st.columns(4)
+    with o1:
+        max_workers = int(
+            st.number_input("Worker Processes", min_value=1, max_value=16, value=2, step=1)
+        )
+    with o2:
+        grid_override = int(
+            st.number_input(
+                "Grid Resolution",
+                min_value=24,
+                max_value=400,
+                value=int(cfg.grid_resolution),
+                step=10,
+            )
+        )
+    with o3:
+        gen_por = st.checkbox("POR Comparison Summary", value=True, key="batch_por_cmp")
+    with o4:
+        por_options = [item.name for item in queue] if queue else ["POR"]
+        por_choice = str(
+            st.selectbox("POR Baseline Name", options=por_options, index=0, disabled=not gen_por)
+        )
+
+    active_jid: str | None = st.session_state.batch_job_id
+    is_running = False
+    if active_jid is not None:
+        snap_now = batch_mgr.get_snapshot(active_jid)
+        is_running = snap_now.status in (BatchJobStatus.PENDING, BatchJobStatus.RUNNING)
+
+    has_outputs = any([inc_film, inc_etching, inc_pre, inc_charging, inc_mp])
+    b1, b2 = st.columns(2)
+    with b1:
+        if st.button(
+            "Start Batch Export",
+            type="primary",
+            disabled=(not queue or not has_outputs or is_running),
+        ):
+            st.session_state.batch_error = None
+            batch_out_dir = Path(
+                tempfile.mkdtemp(dir=st.session_state.export_dir, prefix="batch_run_")
+            )
+            opts = BatchExportOptions(
+                include_film=inc_film,
+                include_etching=inc_etching,
+                include_pre=inc_pre,
+                include_charging=inc_charging,
+                include_moving_pattern=inc_mp,
+                include_video=inc_video,
+                por_recipe_name=por_choice if queue else None,
+                generate_por_comparison=gen_por,
+                max_workers=max_workers,
+                initial_film_thickness_um=initial_film_um,
+                grid_resolution_override=grid_override,
+            )
+            st.session_state.batch_job_id = batch_mgr.submit_batch(
+                queue,
+                batch_out_dir,
+                machine_config=machine,
+                sim_config=cfg,
+                options=opts,
+            )
+            st.rerun()
+    with b2:
+        if st.button("Cancel Batch", disabled=(not is_running or active_jid is None)):
+            if active_jid is not None:
+                batch_mgr.cancel(active_jid)
+            st.rerun()
+
+    @st.fragment(run_every="1s")
+    def _poll_batch_job() -> None:
+        jid: str | None = st.session_state.batch_job_id
+        if jid is None:
+            return
+        snap = batch_mgr.get_snapshot(jid)
+        if snap.status in (BatchJobStatus.PENDING, BatchJobStatus.RUNNING):
+            frac = snap.completed_recipes / float(max(1, snap.total_recipes))
+            cur_txt = f" | last: `{snap.current_recipe}`" if snap.current_recipe else ""
+            st.progress(
+                min(1.0, max(0.0, frac)),
+                text=f"Batch Export: {snap.completed_recipes}/{snap.total_recipes}{cur_txt}",
+            )
+            live_rows = [
+                {"Recipe": r_name, "Status": r_status}
+                for r_name, r_status in snap.recipe_statuses.items()
+            ]
+            st.dataframe(pd.DataFrame(live_rows), use_container_width=True, hide_index=True)
+        elif snap.status in (BatchJobStatus.COMPLETED, BatchJobStatus.CANCELLED):
+            st.session_state.batch_report = batch_mgr.get_report(jid)
+            st.session_state.batch_job_id = None
+            st.rerun()
+        elif snap.status == BatchJobStatus.FAILED:
+            st.session_state.batch_error = snap.error
+            st.session_state.batch_job_id = None
+            st.rerun()
+
+    _poll_batch_job()
+
+    if st.session_state.batch_error:
+        st.error(f"Batch export error: {st.session_state.batch_error}")
+
+    # 3. Results & POR Summary
+    report: BatchExportReport | None = st.session_state.batch_report
+    if report is not None:
+        st.divider()
+        st.subheader("3. Batch Outcomes & POR Summary")
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Completed", report.succeeded_count)
+        k2.metric("Failed (Isolated)", report.failed_count)
+        k3.metric("Cancelled", report.cancelled_count)
+        k4.metric("Elapsed", f"{report.total_duration_s:.2f} s")
+
+        if report.cancelled:
+            st.warning("Batch export was cancelled before all recipes completed.")
+
+        out_rows = [
+            {
+                "Recipe": o.recipe_name,
+                "Status": o.status,
+                "Duration (s)": round(o.duration_s, 3),
+                "Generated Files": len(o.output_files),
+                "Error": o.error or "",
+            }
+            for o in report.outcomes
+        ]
+        st.dataframe(pd.DataFrame(out_rows), use_container_width=True, hide_index=True)
+
+        if report.comparison_reports:
+            st.subheader(f"POR Relative Comparison Summary (POR = {report.por_recipe_name})")
+            metric_keys = list(report.comparison_reports.keys())
+            sel_metric = str(
+                st.selectbox("Summary Metric", options=metric_keys, key="batch_cmp_metric")
+            )
+            cmp_rep = report.comparison_reports[sel_metric]
+            cmp_rows = [
+                {
+                    "Recipe": c.recipe_name,
+                    "POR": "Yes" if c.is_por else "No",
+                    f"Mean ({cmp_rep.metric_unit})": c.stats.mean,
+                    "NU%": c.stats.nu_pct,
+                    "Mean Δ vs POR (%)": c.mean_delta_pct,
+                    "2D Diff RMSE": c.diff_rmse,
+                }
+                for c in cmp_rep.candidates
+            ]
+            st.dataframe(pd.DataFrame(cmp_rows), use_container_width=True, hide_index=True)
+
+        zip_bytes = _build_batch_zip_bytes(report)
+        st.download_button(
+            "Download All Batch Outputs (.zip)",
+            data=zip_bytes,
+            file_name="eos_sim_batch_outputs.zip",
+            mime="application/zip",
+        )
+
+
 def main() -> None:
     st.set_page_config(page_title="EOS Simulator v2", layout="wide")
     _init_session_state()
@@ -2365,6 +2654,7 @@ def main() -> None:
             "Charging (KPFM) Explorer",
             "POR Comparison & 2D Diff",
             "AutoTuner v2 (DOE Calibration)",
+            "Batch Export Console",
         ],
         index=0,
     )
@@ -2381,8 +2671,10 @@ def main() -> None:
         _render_charging_explorer_page()
     elif page == "POR Comparison & 2D Diff":
         _render_por_comparison_page()
-    else:
+    elif page == "AutoTuner v2 (DOE Calibration)":
         _render_autotuner_page()
+    else:
+        _render_batch_export_page()
 
 
 if __name__ == "__main__":

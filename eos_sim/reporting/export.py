@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
 
 import numpy as np
 
+from eos_sim.core.config import SimConfig
+from eos_sim.core.kinematics import KinematicsState, build_kinematics_timeline
+from eos_sim.core.models import MachineConfig, Recipe
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
@@ -608,6 +612,167 @@ def render_charging_summary_png(
     ax4.set_xlabel("Radius (mm)")
     ax4.set_ylabel("Wall Shear Stress (Pa)")
     ax4.grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    canvas.print_png(str(path))
+    return path
+
+
+def _sample_moving_pattern(
+    recipe: Recipe,
+    machine_config: MachineConfig,
+    sim_config: SimConfig,
+    *,
+    sample_fps: float = 30.0,
+) -> list[KinematicsState]:
+    if sample_fps <= 0.0:
+        raise ValueError(f"sample_fps must be > 0, got {sample_fps}")
+    timeline = build_kinematics_timeline(recipe, machine_config, sim_config)
+    total_t = max(0.0, float(timeline.total_duration_s))
+    n_samples = max(2, int(math.ceil(total_t * float(sample_fps))) + 1)
+    times = np.linspace(0.0, total_t, n_samples, dtype=np.float64)
+    return [timeline.sample(float(t)) for t in times]
+
+
+def export_moving_pattern_csv(
+    filepath: str | Path,
+    recipe: Recipe,
+    machine_config: MachineConfig,
+    sim_config: SimConfig,
+    *,
+    sample_fps: float = 30.0,
+) -> Path:
+    """Export sampled nozzle kinematics trajectory in Chamber and Wafer frames to CSV."""
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    states = _sample_moving_pattern(
+        recipe, machine_config, sim_config, sample_fps=sample_fps
+    )
+
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "time_s",
+                "process_index",
+                "active_arm_id",
+                "rpm",
+                "flow_rate_ml_min",
+                "nozzle_chamber_x_mm",
+                "nozzle_chamber_y_mm",
+                "nozzle_wafer_x_mm",
+                "nozzle_wafer_y_mm",
+                "nozzle_radius_mm",
+            ]
+        )
+        for st in states:
+            cx, cy = (
+                (float(st.nozzle_pos_chamber_mm[0]), float(st.nozzle_pos_chamber_mm[1]))
+                if st.nozzle_pos_chamber_mm is not None
+                else (math.nan, math.nan)
+            )
+            wx, wy = (
+                (float(st.nozzle_pos_wafer_mm[0]), float(st.nozzle_pos_wafer_mm[1]))
+                if st.nozzle_pos_wafer_mm is not None
+                else (math.nan, math.nan)
+            )
+            wr = math.hypot(wx, wy) if not math.isnan(wx) else math.nan
+            writer.writerow(
+                [
+                    f"{st.time_s:.6f}",
+                    st.process_index,
+                    st.active_arm_id,
+                    f"{st.rpm:.3f}",
+                    f"{st.flow_rate_ml_min:.3f}",
+                    f"{cx:.4f}" if not math.isnan(cx) else "",
+                    f"{cy:.4f}" if not math.isnan(cy) else "",
+                    f"{wx:.4f}" if not math.isnan(wx) else "",
+                    f"{wy:.4f}" if not math.isnan(wy) else "",
+                    f"{wr:.4f}" if not math.isnan(wr) else "",
+                ]
+            )
+    return path
+
+
+def render_moving_pattern_png(
+    filepath: str | Path,
+    recipe: Recipe,
+    machine_config: MachineConfig,
+    sim_config: SimConfig,
+    *,
+    sample_fps: float = 30.0,
+    dpi: int = 150,
+) -> Path:
+    """Render a 2-panel Moving Pattern PNG (Wafer-frame trajectory & r(t)/RPM) via OO Matplotlib."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    states = _sample_moving_pattern(
+        recipe, machine_config, sim_config, sample_fps=sample_fps
+    )
+
+    fig = Figure(figsize=(11.0, 5.0), dpi=dpi)
+    canvas = FigureCanvasAgg(fig)
+
+    r_wafer_mm = float(machine_config.wafer.radius_mm)
+    ax1 = fig.add_subplot(1, 2, 1)
+    theta = np.linspace(0.0, 2.0 * np.pi, 181)
+    ax1.plot(
+        r_wafer_mm * np.cos(theta),
+        r_wafer_mm * np.sin(theta),
+        color="#374151",
+        linewidth=1.5,
+        label="Wafer Edge",
+    )
+
+    times = np.array([st.time_s for st in states], dtype=np.float64)
+    rpms = np.array([st.rpm for st in states], dtype=np.float64)
+    wx_list: list[float] = []
+    wy_list: list[float] = []
+    wr_list: list[float] = []
+    t_noz_list: list[float] = []
+    for st in states:
+        if st.nozzle_pos_wafer_mm is not None:
+            wx = float(st.nozzle_pos_wafer_mm[0])
+            wy = float(st.nozzle_pos_wafer_mm[1])
+            wx_list.append(wx)
+            wy_list.append(wy)
+            wr_list.append(math.hypot(wx, wy))
+            t_noz_list.append(st.time_s)
+
+    if wx_list:
+        sc = ax1.scatter(
+            wx_list,
+            wy_list,
+            c=t_noz_list,
+            cmap="plasma",
+            s=10,
+            label="Nozzle (Wafer Frame)",
+        )
+        fig.colorbar(sc, ax=ax1, label="Time (s)")
+
+    ax1.set_xlim(-r_wafer_mm * 1.08, r_wafer_mm * 1.08)
+    ax1.set_ylim(-r_wafer_mm * 1.08, r_wafer_mm * 1.08)
+    ax1.set_aspect("equal")
+    ax1.set_title(f"{recipe.name} — Moving Pattern (Wafer Frame)")
+    ax1.set_xlabel("X (mm)")
+    ax1.set_ylabel("Y (mm)")
+    ax1.grid(True, alpha=0.3)
+
+    ax2 = fig.add_subplot(1, 2, 2)
+    if t_noz_list:
+        ax2.plot(t_noz_list, wr_list, color="#1d4ed8", linewidth=2.0, label="Nozzle Radius (mm)")
+    ax2.set_xlabel("Time (s)")
+    ax2.set_ylabel("Nozzle Radius (mm)", color="#1d4ed8")
+    ax2.set_ylim(0.0, r_wafer_mm * 1.1)
+    ax2.grid(True, alpha=0.3)
+
+    ax2_rpm = ax2.twinx()
+    ax2_rpm.plot(times, rpms, color="#dc2626", linestyle="--", linewidth=1.5, label="Spin Speed (RPM)")
+    ax2_rpm.set_ylabel("Spin Speed (RPM)", color="#dc2626")
+    ax2.set_title("Nozzle Radial Position & RPM Schedule")
 
     fig.tight_layout()
     canvas.print_png(str(path))
