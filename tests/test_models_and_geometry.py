@@ -55,20 +55,22 @@ class TestFluidProperties:
         assert diw.name == "DIW"
         assert diw.viscosity_mpa_s == pytest.approx(1.0)
         assert diw.surface_tension_mn_m == pytest.approx(72.8)
+        assert diw.evaporation_rate_um_s == pytest.approx(0.3)
 
         si = diw.to_si()
         assert isinstance(si, FluidPropertiesSI)
         assert si.density_kg_m3 == pytest.approx(998.0)
         assert si.viscosity_pa_s == pytest.approx(1e-3)
         assert si.surface_tension_n_m == pytest.approx(0.0728)
-        assert si.evaporation_rate_m_s == pytest.approx(0.0)
+        assert si.evaporation_rate_m_s == pytest.approx(0.3e-6)
 
         ipa = FluidProperties.ipa()
         assert ipa.surface_tension_mn_m < diw.surface_tension_mn_m
-        assert ipa.evaporation_rate_um_s > 0.0
+        assert ipa.evaporation_rate_um_s == pytest.approx(3.0)
 
         dhf = FluidProperties.dhf()
         assert dhf.name == "DHF"
+        assert dhf.evaporation_rate_um_s == pytest.approx(0.3)
 
     def test_independent_instances_per_process(self) -> None:
         p1 = Process(arm_id=1, flow_rate_ml_min=1000.0, total_duration_s=5.0)

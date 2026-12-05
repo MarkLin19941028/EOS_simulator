@@ -205,18 +205,6 @@ def _mean_wafer_thickness_um(film_state: FilmSolverState, grid: WaferGrid) -> fl
     return float(np.mean(film_state.h_m[grid.wafer_mask]) * m_to_um(1.0))
 
 
-def _fluid_cache_key(fluid: FluidProperties) -> tuple[Any, ...]:
-    return (
-        fluid.name,
-        fluid.density_kg_m3,
-        fluid.viscosity_mpa_s,
-        fluid.surface_tension_mn_m,
-        fluid.evaporation_rate_um_s,
-        fluid.conductivity_s_m,
-        fluid.relative_permittivity,
-    )
-
-
 def run_simulation(
     recipe: Recipe,
     machine_config: MachineConfig | None = None,
@@ -257,7 +245,7 @@ def run_simulation(
     def get_fluid_si(kin_state: KinematicsState) -> FluidPropertiesSI:
         if kin_state.fluid is None:
             return default_fluid_si
-        key = _fluid_cache_key(kin_state.fluid)
+        key = kin_state.fluid.cache_key()
         cached = fluid_si_cache.get(key)
         if cached is None:
             cached = kin_state.fluid.to_si()

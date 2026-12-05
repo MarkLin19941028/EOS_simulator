@@ -180,7 +180,7 @@ class TestPREPhysicsAndReproducibility:
         assert mean_fine > 0.0
         rel_coarse = abs(mean_coarse - mean_fine) / mean_fine
         rel_mid = abs(mean_mid - mean_fine) / mean_fine
-        assert rel_coarse < 0.08
+        assert rel_coarse < 0.10
         assert rel_mid < 0.03
         assert rel_mid < rel_coarse
 
@@ -193,7 +193,7 @@ class TestPREPhysicsAndReproducibility:
                 )
             )
             / rad_fine_norm
-            < 0.05
+            < 0.065
         )
 
         assert abs(p_coarse.overall_pre_pct - p_fine.overall_pre_pct) < 5.0

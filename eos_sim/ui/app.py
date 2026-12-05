@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import tempfile
 from typing import Literal
+import uuid
 import zipfile
 
 import numpy as np
@@ -49,6 +50,7 @@ from eos_sim.core.recipe_io import (
 from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.pre import PREResult
+from eos_sim.physics.preview import LivePreviewFilmManager, PreviewJobState
 from eos_sim.physics.runner import SimulationResult
 from eos_sim.reporting.batch import (
     BatchExportOptions,
@@ -123,6 +125,12 @@ def get_calibration_manager() -> CalibrationJobManager:
 def get_batch_manager() -> BatchJobManager:
     """Persistent background batch export manager surviving Streamlit reruns."""
     return BatchJobManager()
+
+
+@st.cache_resource
+def get_live_preview_manager() -> LivePreviewFilmManager:
+    """Persistent daemon-thread background film preview manager."""
+    return LivePreviewFilmManager()
 
 
 def _sanitize_filename(name: str) -> str:
@@ -246,6 +254,10 @@ def _init_session_state() -> None:
         st.session_state.mp_preview_key = None
     if "mp_preview_files" not in st.session_state:
         st.session_state.mp_preview_files = {}
+    if "live_preview_auto_update" not in st.session_state:
+        st.session_state.live_preview_auto_update = True
+    if "live_preview_session_id" not in st.session_state:
+        st.session_state.live_preview_session_id = uuid.uuid4().hex
 
 
 def _register_library_result(res: SimulationResult) -> str:
@@ -316,25 +328,84 @@ def _render_live_preview_section(
         """,
         unsafe_allow_html=True,
     )
-    h_title, h_btn, _ = st.columns([2.6, 1.0, 2.4], vertical_alignment="center")
+    preview_key = json.dumps(
+        {"recipe": recipe.to_dict(), "machine": machine.to_dict(), "cfg": cfg.to_dict()},
+        sort_keys=True,
+    )
+
+    h_title, h_btn, h_auto, h_status = st.columns(
+        [2.3, 0.95, 0.95, 1.8], vertical_alignment="center"
+    )
     with h_title:
         st.subheader("Live Recipe Simulation & Moving Pattern")
     with h_btn:
-        if st.button("Refresh Preview", key="btn_refresh_live_preview", type="primary"):
+        refresh_clicked = st.button(
+            "Refresh Preview", key="btn_refresh_live_preview", type="primary"
+        )
+    with h_auto:
+        auto_update = st.checkbox(
+            "Auto Film",
+            value=bool(st.session_state.live_preview_auto_update),
+            key="chk_auto_live_film",
+            help="Automatically recompute 2D continuum liquid film in the background when parameters change.",
+        )
+        st.session_state.live_preview_auto_update = bool(auto_update)
+
+    mgr = get_live_preview_manager()
+    session_id = str(st.session_state.live_preview_session_id)
+    if refresh_clicked:
+        mgr.submit(preview_key, recipe, machine, cfg, session_id=session_id, force=True)
+    elif auto_update and mgr.get_cached(preview_key) is None:
+        mgr.submit(preview_key, recipe, machine, cfg, session_id=session_id, force=False)
+
+    cached_film = mgr.get_cached(preview_key)
+
+    @st.fragment(run_every="0.5s")
+    def _poll_live_preview_film() -> None:
+        st_info = mgr.status(preview_key, session_id=session_id)
+        if st_info.state == PreviewJobState.RUNNING:
+            st.progress(
+                max(0.0, min(1.0, st_info.progress)),
+                text=f"Computing film {int(st_info.progress * 100)}%...",
+            )
+        elif st_info.state == PreviewJobState.READY and st_info.data is not None:
             st.rerun()
+        elif st_info.state == PreviewJobState.ERROR:
+            st.warning(f"Film preview error: {st_info.error}")
+        else:
+            st.caption('Click "Refresh Preview" to compute liquid film')
+
+    with h_status:
+        if cached_film is not None:
+            st.caption(
+                f"Continuum Film ({cached_film['gn']}x{cached_film['gn']} TVD) · "
+                f"{cached_film['compute_ms']:.0f} ms · max {cached_film['vmax_um']:.1f} µm"
+            )
+        elif auto_update or refresh_clicked:
+            _poll_live_preview_film()
+        else:
+            st_info = mgr.status(preview_key, session_id=session_id)
+            if st_info.state == PreviewJobState.RUNNING:
+                _poll_live_preview_film()
+            elif st_info.state == PreviewJobState.ERROR:
+                st.warning(f"Film preview error: {st_info.error}")
+            else:
+                st.caption('Click "Refresh Preview" to compute liquid film')
 
     try:
-        payload = build_live_preview_payload(recipe, machine, cfg)
+        payload = build_live_preview_payload(
+            recipe,
+            machine,
+            cfg,
+            include_film=False,
+            film_data=cached_film,
+        )
     except Exception as exc:
         st.warning(f"Unable to build live preview: {exc}")
         return
 
     components.html(render_live_preview_html(payload), height=495, scrolling=False)
 
-    preview_key = json.dumps(
-        {"recipe": recipe.to_dict(), "machine": machine.to_dict(), "cfg": cfg.to_dict()},
-        sort_keys=True,
-    )
     cached_files: dict[str, Path] = (
         st.session_state.mp_preview_files
         if st.session_state.mp_preview_key == preview_key

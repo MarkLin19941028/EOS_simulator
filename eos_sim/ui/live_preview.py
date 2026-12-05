@@ -1,7 +1,7 @@
 """HTML5 Canvas 60 FPS live recipe simulation & Moving Pattern preview.
 
-Note: The embedded JS 2D film integrator is a lightweight UI visual preview only;
-authoritative SI-unit physics lives in ``eos_sim/physics/film_solver.py``.
+Authoritative thin-film physics and async preview management live in
+``eos_sim.physics.preview``; this module handles UI payload assembly and Canvas rendering.
 """
 
 from __future__ import annotations
@@ -12,6 +12,23 @@ from typing import Any
 from eos_sim.core.config import SimConfig
 from eos_sim.core.kinematics import ArmState, build_kinematics_timeline
 from eos_sim.core.models import MachineConfig, Recipe
+from eos_sim.physics.preview import (
+    LivePreviewFilmManager,
+    PreviewFilmData,
+    PreviewJobState,
+    PreviewJobStatus,
+    compute_live_preview_film,
+)
+
+__all__ = [
+    "LivePreviewFilmManager",
+    "PreviewFilmData",
+    "PreviewJobState",
+    "PreviewJobStatus",
+    "build_live_preview_payload",
+    "compute_live_preview_film",
+    "render_live_preview_html",
+]
 
 
 def build_live_preview_payload(
@@ -21,6 +38,9 @@ def build_live_preview_payload(
     *,
     fps: float = 30.0,
     max_frames: int = 1800,
+    include_film: bool = True,
+    film_data: dict[str, Any] | None = None,
+    preview_grid_resolution: int = 56,
 ) -> dict[str, Any]:
     """Sample analytical kinematics timeline into a compact JSON-serializable payload."""
     timeline = build_kinematics_timeline(recipe, machine, sim_config)
@@ -109,6 +129,21 @@ def build_live_preview_payload(
             f_wx.append(None)
             f_wy.append(None)
 
+    film_payload = (
+        film_data
+        if film_data is not None
+        else (
+            compute_live_preview_film(
+                recipe,
+                machine,
+                sim_config,
+                preview_grid_resolution=preview_grid_resolution,
+            )
+            if include_film
+            else None
+        )
+    )
+
     return {
         "recipe_name": recipe.name,
         "spin_dir": recipe.spin_dir,
@@ -146,6 +181,7 @@ def build_live_preview_payload(
             "wx": f_wx,
             "wy": f_wy,
         },
+        "film": film_payload,
     }
 
 
@@ -327,37 +363,25 @@ def render_live_preview_html(
   const ctxC = chamberCanvas.getContext("2d");
   const ctxP = patternCanvas.getContext("2d");
 
-  // 56x56 wafer-frame deterministic thin-film grid with fixed timestep & checkpoint cache
-  const GN = 56;
-  const FIXED_DT = 0.015;
-  const CKPT_STRIDE = 20;
-  const rWaferMm = Number(wafer.radius_mm || 150);
-  const dxMm = (2 * rWaferMm) / GN;
-  const filmH = new Float32Array(GN * GN);
-  const filmTmp = new Float32Array(GN * GN);
-  const filmMask = new Uint8Array(GN * GN);
-  const filmX = new Float32Array(GN * GN);
-  const filmY = new Float32Array(GN * GN);
-  let simStepIdx = 0;
-  const checkpoints = new Map();
-  checkpoints.set(0, new Float32Array(GN * GN));
-  for (let j = 0; j < GN; j++) {
-    const wy = rWaferMm - ((j + 0.5) / GN) * (2 * rWaferMm);
-    for (let i = 0; i < GN; i++) {
-      const wx = -rWaferMm + ((i + 0.5) / GN) * (2 * rWaferMm);
-      const cell = j * GN + i;
-      filmX[cell] = wx;
-      filmY[cell] = wy;
-      if (Math.hypot(wx, wy) <= rWaferMm) {
-        filmMask[cell] = 1;
-      }
+  // Precomputed continuum thin-film uint8 keyframes from backend ContinuumFilmSolver
+  const FILM = DATA.film || null;
+  const filmGn = FILM ? Math.max(1, Number(FILM.gn || 80)) : 1;
+  const filmTimes = (FILM && Array.isArray(FILM.times)) ? FILM.times : [];
+  const filmAngs = (FILM && Array.isArray(FILM.angs)) ? FILM.angs : [];
+  const filmFrameSize = filmGn * filmGn;
+  let filmBytes = null;
+  if (FILM && FILM.frames_b64) {
+    const bin = atob(FILM.frames_b64);
+    filmBytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      filmBytes[i] = bin.charCodeAt(i);
     }
   }
   const filmCanvas = document.createElement("canvas");
-  filmCanvas.width = GN;
-  filmCanvas.height = GN;
+  filmCanvas.width = filmGn;
+  filmCanvas.height = filmGn;
   const filmCtx = filmCanvas.getContext("2d");
-  const filmImg = filmCtx.createImageData(GN, GN);
+  const filmImg = filmCtx.createImageData(filmGn, filmGn);
 
   const VIRIDIS_STOPS = [
     [68, 1, 84],
@@ -560,125 +584,48 @@ def render_live_preview_html(
     };
   }
 
-  function advanceFixedStep(tStart, dt) {
-    if (dt <= 0) return;
-    const s = sampleAtTime(tStart + 0.5 * dt);
-    const omega = Math.abs(s.rpm) * 2 * Math.PI / 60;
+  let lastRenderedFilmIdx = -1;
 
-    // Sub-stamped continuous Gaussian deposition in wafer frame
-    if (s.spray === 1 && s.cx !== null) {
-      const depSubs = Math.max(1, Math.min(8, Math.ceil(omega * dt / 0.12)));
-      const subDepDt = dt / depSubs;
-      const sigma = 1.55 * dxMm;
-      const invTwoSig2 = 1.0 / (2.0 * sigma * sigma);
-      const rCut = 3.0 * sigma;
-      const rCut2 = rCut * rCut;
-
-      for (let ks = 0; ks < depSubs; ks++) {
-        const sd = sampleAtTime(tStart + (ks + 0.5) * subDepDt);
-        if (sd.spray !== 1 || sd.wx === null || sd.wy === null) continue;
-        const flowFactor = Math.max(0.25, (sd.flow || 1000) / 1000.0);
-        const amp = 150.0 * flowFactor * subDepDt;
-        const iMin = Math.max(0, Math.floor((sd.wx - rCut + rWaferMm) / dxMm));
-        const iMax = Math.min(GN - 1, Math.ceil((sd.wx + rCut + rWaferMm) / dxMm));
-        const jMin = Math.max(0, Math.floor((rWaferMm - (sd.wy + rCut)) / dxMm));
-        const jMax = Math.min(GN - 1, Math.ceil((rWaferMm - (sd.wy - rCut)) / dxMm));
-        for (let j = jMin; j <= jMax; j++) {
-          for (let i = iMin; i <= iMax; i++) {
-            const cell = j * GN + i;
-            if (!filmMask[cell]) continue;
-            const dx = filmX[cell] - sd.wx;
-            const dy = filmY[cell] - sd.wy;
-            const d2 = dx * dx + dy * dy;
-            if (d2 <= rCut2) {
-              filmH[cell] += amp * Math.exp(-d2 * invTwoSig2);
-            }
-          }
-        }
-      }
+  function filmTimeIndex(t) {
+    const m = filmTimes.length;
+    if (m === 0) return -1;
+    if (m === 1 || t <= filmTimes[0]) return 0;
+    if (t >= filmTimes[m - 1]) return m - 1;
+    let lo = 0, hi = m - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (filmTimes[mid] <= t) lo = mid;
+      else hi = mid - 1;
     }
-
-    // Isotropic Cartesian face-flux finite-volume outflow: u_r ~ (rho / mu) * omega^2 * r * h^2
-    const fluidRatio = (Math.max(100.0, s.dens || 998.0) / 998.0) / Math.max(0.1, s.visc || 1.0);
-    const centCoeff = fluidRatio * (omega * omega) * 0.00025;
-    const maxRate = (1.15 * centCoeff * rWaferMm) / dxMm;
-    const nSub = Math.max(1, Math.min(120, Math.ceil((maxRate * dt) / 0.20)));
-    const subDt = dt / nSub;
-    const cflRatio = subDt / dxMm;
-    const diffAlpha = Math.min(0.12, 2.2 * subDt);
-    const evapLossSub = Math.max(0, s.evap || 0) * subDt;
-    const halfDx = 0.5 * dxMm;
-
-    for (let sub = 0; sub < nSub; sub++) {
-      for (let j = 0; j < GN; j++) {
-        for (let i = 0; i < GN; i++) {
-          const cell = j * GN + i;
-          if (!filmMask[cell]) {
-            filmTmp[cell] = 0;
-            continue;
-          }
-          const h = filmH[cell];
-          const hL = (i > 0 && filmMask[cell - 1]) ? filmH[cell - 1] : 0;
-          const hR = (i < GN - 1 && filmMask[cell + 1]) ? filmH[cell + 1] : 0;
-          const hU = (j > 0 && filmMask[cell - GN]) ? filmH[cell - GN] : 0;
-          const hD = (j < GN - 1 && filmMask[cell + GN]) ? filmH[cell + GN] : 0;
-
-          const x = filmX[cell];
-          const y = filmY[cell];
-          const xR = x + halfDx;
-          const xL = x - halfDx;
-          const yT = y + halfDx;
-          const yB = y - halfDx;
-
-          const hxR = (xR >= 0) ? h : hR;
-          const hxL = (xL >= 0) ? hL : h;
-          const hyT = (yT >= 0) ? h : hU;
-          const hyB = (yB >= 0) ? hD : h;
-
-          const qR = centCoeff * xR * (hxR * (hxR * hxR) / (100.0 + hxR * hxR));
-          const qL = centCoeff * xL * (hxL * (hxL * hxL) / (100.0 + hxL * hxL));
-          const qT = centCoeff * yT * (hyT * (hyT * hyT) / (100.0 + hyT * hyT));
-          const qB = centCoeff * yB * (hyB * (hyB * hyB) / (100.0 + hyB * hyB));
-
-          const divFlux = ((qR - qL) + (qT - qB)) * cflRatio;
-          const diffTerm = diffAlpha * (hL + hR + hU + hD - 4 * h);
-          const hNext = h - divFlux + diffTerm - evapLossSub;
-          filmTmp[cell] = hNext > 1e-4 ? Math.min(120.0, hNext) : 0;
-        }
-      }
-      filmH.set(filmTmp);
-    }
+    return lo;
   }
 
-  function syncFilmToTime(tTarget) {
-    const targetStep = Math.round(Math.max(0, tTarget) / FIXED_DT);
-    if (targetStep === simStepIdx) return;
-
-    if (targetStep < simStepIdx || targetStep > simStepIdx + CKPT_STRIDE) {
-      let bestStep = 0;
-      let bestData = checkpoints.get(0);
-      checkpoints.forEach((buf, step) => {
-        if (step <= targetStep && step > bestStep) {
-          bestStep = step;
-          bestData = buf;
-        }
-      });
-      if (bestData) {
-        filmH.set(bestData);
-        simStepIdx = bestStep;
+  function renderFilmAtTime(t) {
+    if (!filmBytes || filmTimes.length === 0) return -1;
+    const k = filmTimeIndex(t);
+    if (k < 0) return -1;
+    if (k === lastRenderedFilmIdx) return k;
+    const off = k * filmFrameSize;
+    if (off + filmFrameSize > filmBytes.length) {
+      return -1;
+    }
+    const pxData = filmImg.data;
+    for (let cell = 0; cell < filmFrameSize; cell++) {
+      const v = filmBytes[off + cell];
+      const pxOff = cell * 4;
+      if (v === 0) {
+        pxData[pxOff + 3] = 0;
       } else {
-        filmH.fill(0);
-        simStepIdx = 0;
+        const lutIdx = Math.min(255, Math.max(0, Math.round(((v - 1.0) / 254.0) * 255))) * 3;
+        pxData[pxOff] = VIRIDIS_LUT[lutIdx];
+        pxData[pxOff + 1] = VIRIDIS_LUT[lutIdx + 1];
+        pxData[pxOff + 2] = VIRIDIS_LUT[lutIdx + 2];
+        pxData[pxOff + 3] = 232;
       }
     }
-
-    while (simStepIdx < targetStep) {
-      advanceFixedStep(simStepIdx * FIXED_DT, FIXED_DT);
-      simStepIdx++;
-      if (simStepIdx % CKPT_STRIDE === 0 && !checkpoints.has(simStepIdx)) {
-        checkpoints.set(simStepIdx, new Float32Array(filmH));
-      }
-    }
+    filmCtx.putImageData(filmImg, 0, 0);
+    lastRenderedFilmIdx = k;
+    return k;
   }
 
   function drawNotch(ctx, vp, radiusMm, depthMm, halfW, angleRad) {
@@ -748,31 +695,19 @@ def render_live_preview_html(
 
     // Real-time 2D liquid film thickness overlay when showFilm is enabled
     if (showFilm) {
-      const pxData = filmImg.data;
-      const vmax = 35.0;
-      for (let cell = 0; cell < GN * GN; cell++) {
-        const off = cell * 4;
-        const val = filmH[cell];
-        if (!filmMask[cell] || val < 0.15) {
-          pxData[off + 3] = 0;
-        } else {
-          const lutIdx = Math.min(255, Math.max(0, Math.round((val / vmax) * 255))) * 3;
-          pxData[off] = VIRIDIS_LUT[lutIdx];
-          pxData[off + 1] = VIRIDIS_LUT[lutIdx + 1];
-          pxData[off + 2] = VIRIDIS_LUT[lutIdx + 2];
-          pxData[off + 3] = 232;
-        }
+      const filmIdx = renderFilmAtTime(s.t);
+      if (filmIdx >= 0) {
+        const filmAng = (filmIdx < filmAngs.length) ? Number(filmAngs[filmIdx]) : ang;
+        ctxC.save();
+        ctxC.beginPath();
+        ctxC.arc(ox, oy, rPx, 0, 2 * Math.PI);
+        ctxC.clip();
+        ctxC.translate(ox, oy);
+        ctxC.rotate(-filmAng);
+        ctxC.imageSmoothingEnabled = true;
+        ctxC.drawImage(filmCanvas, -rPx, -rPx, 2 * rPx, 2 * rPx);
+        ctxC.restore();
       }
-      filmCtx.putImageData(filmImg, 0, 0);
-      ctxC.save();
-      ctxC.beginPath();
-      ctxC.arc(ox, oy, rPx, 0, 2 * Math.PI);
-      ctxC.clip();
-      ctxC.translate(ox, oy);
-      ctxC.rotate(-ang);
-      ctxC.imageSmoothingEnabled = true;
-      ctxC.drawImage(filmCanvas, -rPx, -rPx, 2 * rPx, 2 * rPx);
-      ctxC.restore();
     }
 
     ctxC.beginPath();
@@ -843,6 +778,10 @@ def render_live_preview_html(
     ctxC.fillStyle = "#eef4fa";
     for (let li = 0; li < lines.length; li++) {
       ctxC.fillText(lines[li], 12 * dpr, (20 + li * 16) * dpr);
+    }
+    if (showFilm && !filmBytes) {
+      ctxC.fillStyle = "#ffcb6b";
+      ctxC.fillText("Film: Computing / Click Refresh", 12 * dpr, (20 + lines.length * 16) * dpr);
     }
   }
 
@@ -1003,10 +942,6 @@ def render_live_preview_html(
     const dtSim = dtReal * SPEEDS[speedIdx];
     curTime = Math.min(totalDur, curTime + dtSim);
 
-    if (showFilm) {
-      syncFilmToTime(curTime);
-    }
-
     const idx = timeToIndex(curTime);
     updateUI(idx, curTime);
 
@@ -1027,11 +962,6 @@ def render_live_preview_html(
     } else {
       if (curTime >= totalDur - 1e-4) {
         curTime = 0;
-        simStepIdx = 0;
-        filmH.fill(0);
-      }
-      if (showFilm) {
-        syncFilmToTime(curTime);
       }
       playing = true;
       btnPlay.textContent = "Pause";
@@ -1044,8 +974,6 @@ def render_live_preview_html(
     playing = false;
     btnPlay.textContent = "Play";
     curTime = 0;
-    simStepIdx = 0;
-    filmH.fill(0);
     updateUI(0, 0);
   });
 
@@ -1053,9 +981,6 @@ def render_live_preview_html(
     showFilm = !showFilm;
     btnToggleFilm.textContent = showFilm ? "Hide Film" : "Show Film";
     btnToggleFilm.classList.toggle("btn-primary", showFilm);
-    if (showFilm) {
-      syncFilmToTime(curTime);
-    }
     updateUI(curIdx, curTime);
   });
 
@@ -1074,9 +999,6 @@ def render_live_preview_html(
     btnPlay.textContent = "Play";
     const idx = Math.max(0, Math.min(N - 1, Number(scrubber.value || 0)));
     curTime = Number(times[idx] || 0);
-    if (showFilm) {
-      syncFilmToTime(curTime);
-    }
     updateUI(idx, curTime);
   });
 

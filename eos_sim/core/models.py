@@ -122,7 +122,7 @@ class FluidProperties:
     density_kg_m3: float = 998.0
     viscosity_mpa_s: float = 1.0
     surface_tension_mn_m: float = 72.8
-    evaporation_rate_um_s: float = 0.0
+    evaporation_rate_um_s: float = 0.3
     conductivity_s_m: float = 5.0e-12
     relative_permittivity: float = 80.0
 
@@ -146,6 +146,18 @@ class FluidProperties:
 
     def copy(self) -> FluidProperties:
         return replace(self)
+
+    def cache_key(self) -> tuple[Any, ...]:
+        """Return a hashable key capturing all physical fluid properties."""
+        return (
+            self.name,
+            self.density_kg_m3,
+            self.viscosity_mpa_s,
+            self.surface_tension_mn_m,
+            self.evaporation_rate_um_s,
+            self.conductivity_s_m,
+            self.relative_permittivity,
+        )
 
     def to_si(self) -> FluidPropertiesSI:
         """Convert fluid properties into SI units."""
@@ -189,7 +201,7 @@ class FluidProperties:
             density_kg_m3=998.0,
             viscosity_mpa_s=1.0,
             surface_tension_mn_m=72.8,
-            evaporation_rate_um_s=0.0,
+            evaporation_rate_um_s=0.3,
             conductivity_s_m=5.0e-12,
             relative_permittivity=80.0,
         )
@@ -202,7 +214,7 @@ class FluidProperties:
             density_kg_m3=786.0,
             viscosity_mpa_s=2.4,
             surface_tension_mn_m=21.7,
-            evaporation_rate_um_s=5.0,
+            evaporation_rate_um_s=3.0,
             conductivity_s_m=6.0e-6,
             relative_permittivity=18.0,
         )
@@ -215,7 +227,7 @@ class FluidProperties:
             density_kg_m3=1005.0,
             viscosity_mpa_s=1.05,
             surface_tension_mn_m=72.0,
-            evaporation_rate_um_s=0.0,
+            evaporation_rate_um_s=0.3,
             conductivity_s_m=1.0e-2,
             relative_permittivity=80.0,
         )

@@ -632,6 +632,15 @@ class TestPlotlyFigures:
             assert key in frames
             assert len(frames[key]) == len(frames["t"])
 
+        assert "film" in payload
+        film = payload["film"]
+        assert isinstance(film, dict)
+        for fkey in ("gn", "times", "angs", "vmax_um", "h_crit_um", "frames_b64", "compute_ms"):
+            assert fkey in film
+        assert len(film["times"]) >= 2
+        assert len(film["angs"]) == len(film["times"])
+        assert len(film["frames_b64"]) > 0
+
         html = render_live_preview_html(payload)
         assert "<canvas" in html
         assert 'id="chamberCanvas"' in html
@@ -643,8 +652,12 @@ class TestPlotlyFigures:
         assert ".seg-group" not in html
         assert "spinSign" not in html
         assert "pushSlider" not in html
-        assert "syncFilmToTime" in html
-        assert "FIXED_DT" in html
+        assert "renderFilmAtTime" in html
+        assert "filmTimeIndex" in html
+        assert "filmAng" in html
+        assert "advanceFixedStep" not in html
+        assert "syncFilmToTime" not in html
+        assert "FIXED_DT" not in html
         assert "Math.abs(ux) + Math.abs(uy)" not in html
         assert "btnModeSpray" not in html
         assert "stepParticles" not in html
@@ -654,6 +667,137 @@ class TestPlotlyFigures:
         # Embedded JSON must escape </script> so script tag isn't broken prematurely
         assert "</script>Test" not in html
         assert "<\\/script>Test" in html
+
+        stale_payload = build_live_preview_payload(recipe, machine, cfg, include_film=False)
+        assert stale_payload["film"] is None
+        stale_html = render_live_preview_html(stale_payload)
+        assert "<canvas" in stale_html
+        assert "Film: Computing / Click Refresh" in stale_html
+
+    def test_live_preview_film_manager_async_and_cancellation(self) -> None:
+        import time
+        from eos_sim.physics.preview import (
+            LivePreviewFilmManager,
+            PreviewFilmData,
+            PreviewJobState,
+            PreviewJobStatus,
+        )
+
+        mgr = LivePreviewFilmManager(max_cache_entries=4)
+        machine = MachineConfig.eos()
+        cfg = SimConfig()
+
+        slow_recipe = Recipe(
+            name="slow_sweep",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=8.0,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=-80.0, speed=20.0), Step(pos=10.0, speed=20.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        fast_recipe = Recipe(
+            name="fast_center",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=0.4,
+                    spin_params=SpinParams(mode="Simple", rpm=1000.0),
+                    steps=[Step(pos=0.0, speed=0.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+
+        mgr.submit("k_slow", slow_recipe, machine, cfg, session_id="sess_a")
+        time.sleep(0.05)
+        mgr.submit("k_fast", fast_recipe, machine, cfg, session_id="sess_a")
+
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            st_fast = mgr.status("k_fast", session_id="sess_a")
+            assert isinstance(st_fast, PreviewJobStatus)
+            assert st_fast.error is None
+            if st_fast.state == PreviewJobState.READY and st_fast.data is not None:
+                assert isinstance(st_fast.data, PreviewFilmData)
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("LivePreviewFilmManager did not finish k_fast within timeout")
+
+        assert mgr.get_cached("k_fast") is not None
+        assert mgr.get_cached("k_slow") is None
+
+        # Multi-session isolation: sess_b must NOT cancel sess_a's running job
+        mgr.submit("k_a2", fast_recipe, machine, cfg, session_id="sess_a")
+        mgr.submit("k_b1", fast_recipe, machine, cfg, session_id="sess_b")
+        deadline2 = time.monotonic() + 20.0
+        while time.monotonic() < deadline2:
+            sa = mgr.status("k_a2", session_id="sess_a")
+            sb = mgr.status("k_b1", session_id="sess_b")
+            if sa.state == PreviewJobState.READY and sb.state == PreviewJobState.READY:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("Multi-session preview jobs did not both finish within timeout")
+
+        assert mgr.get_cached("k_a2") is not None
+        assert mgr.get_cached("k_b1") is not None
+
+    def test_offcenter_sweep_live_preview_ring_is_continuous(self) -> None:
+        import base64
+        import math
+        import numpy as np
+        from eos_sim.core.kinematics import ArmState, build_kinematics_timeline
+        from eos_sim.physics.radial import build_wafer_grid
+        from eos_sim.ui.live_preview import compute_live_preview_film
+
+        recipe = Recipe(
+            name="offcenter_ring",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=1.0,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=-80.0, speed=0.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        machine = MachineConfig.eos()
+        cfg = SimConfig()
+        film = compute_live_preview_film(recipe, machine, cfg, preview_grid_resolution=56)
+
+        tl = build_kinematics_timeline(recipe, machine, cfg)
+        run_iv = next(iv for iv in tl.intervals if iv.state == ArmState.RUNNING_PROCESS)
+        t_check = run_iv.t_start_s + 0.5
+        st = tl.sample(t_check)
+        assert st.nozzle_pos_wafer_mm is not None
+        r_noz_mm = math.hypot(float(st.nozzle_pos_wafer_mm[0]), float(st.nozzle_pos_wafer_mm[1]))
+
+        gn = int(film["gn"])
+        raw = np.frombuffer(base64.b64decode(film["frames_b64"]), dtype=np.uint8).reshape(
+            len(film["times"]), gn, gn
+        )
+        k_idx = min(
+            range(len(film["times"])), key=lambda k: abs(float(film["times"][k]) - t_check)
+        )
+        frame = raw[k_idx][::-1, :]
+
+        grid = build_wafer_grid(gn, machine.wafer.radius_m)
+        r_mm = grid.r_m * 1000.0
+        ring = grid.wafer_mask & (np.abs(r_mm - r_noz_mm) <= 8.0)
+        wet_frac = float(np.mean(frame[ring] > 0))
+        assert wet_frac > 0.90
 
     def test_recipe_editor_renders_live_preview_order_and_moving_pattern_export(self) -> None:
         from streamlit.testing.v1 import AppTest

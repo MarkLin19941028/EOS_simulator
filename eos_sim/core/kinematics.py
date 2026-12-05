@@ -732,3 +732,43 @@ def build_kinematics_timeline(
 ) -> KinematicsTimeline:
     """Compile a Recipe, MachineConfig, and SimConfig into a deterministic KinematicsTimeline."""
     return _TimelineBuilder(recipe, machine, sim_config).build()
+
+
+def recommended_kinematic_substeps(
+    timeline: KinematicsTimeline,
+    t_start_s: float,
+    dt_seg_s: float,
+    *,
+    max_dt_s: float,
+    sigma_m: float,
+    max_dtheta_rad: float = 0.08,
+    max_substeps: int = 128,
+) -> int:
+    """Choose substep count so off-center nozzle rotation per step stays continuous."""
+    if dt_seg_s <= 0.0:
+        return 1
+    n_time = max(1, math.ceil(dt_seg_s / max(1.0e-6, float(max_dt_s))))
+    omega_max = 0.0
+    r_max = 0.0
+    for frac in (0.0, 0.5, 1.0):
+        st = timeline.sample(t_start_s + frac * dt_seg_s)
+        if st.is_spraying and st.nozzle_pos_wafer_m is not None:
+            omega = abs(float(st.omega_rad_s))
+            r_noz = math.hypot(
+                float(st.nozzle_pos_wafer_m[0]), float(st.nozzle_pos_wafer_m[1])
+            )
+            if omega > omega_max:
+                omega_max = omega
+            if r_noz > r_max:
+                r_max = r_noz
+
+    n_ang = 1
+    if r_max > 0.5 * max(0.0, sigma_m) and omega_max > 1.0e-6:
+        dtheta_lim = (
+            min(max_dtheta_rad, max(0.05, 0.8 * sigma_m / r_max))
+            if sigma_m > 0.0
+            else max_dtheta_rad
+        )
+        n_ang = max(1, math.ceil((omega_max * dt_seg_s) / dtheta_lim))
+
+    return max(1, min(int(max_substeps), max(n_time, n_ang)))

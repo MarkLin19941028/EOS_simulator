@@ -13,6 +13,7 @@ from eos_sim.core.kinematics import (
     KinematicsTimeline,
     MotionSegment,
     build_kinematics_timeline,
+    recommended_kinematic_substeps,
 )
 from eos_sim.core.models import (
     FluidProperties,
@@ -270,3 +271,69 @@ class TestStartFromCenterAndMultiProcess:
         assert s3.nozzle_pos_wafer_mm is None
         assert s3.rpm == pytest.approx(1000.0)
         assert s3.omega_rad_s == pytest.approx(-(1000.0 / 60.0) * 2.0 * math.pi)
+
+    def test_recommended_kinematic_substeps_scales_for_offcenter_spray(self) -> None:
+        machine = MachineConfig.eos()
+        cfg = SimConfig()
+
+        offcenter = Recipe(
+            name="offcenter",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=2.0,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=-80.0, speed=0.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        tl_off = build_kinematics_timeline(offcenter, machine, cfg)
+        run_iv = next(iv for iv in tl_off.intervals if iv.state == ArmState.RUNNING_PROCESS)
+        n_off = recommended_kinematic_substeps(
+            tl_off,
+            run_iv.t_start_s + 0.1,
+            0.0833,
+            max_dt_s=0.02,
+            sigma_m=0.005,
+        )
+        assert n_off >= 25
+
+        center_or_dry = Recipe(
+            name="center_and_dry",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=1.0,
+                    spin_params=SpinParams(mode="Simple", rpm=1000.0),
+                    steps=[Step(pos=0.0, speed=0.0)],
+                    fluid=FluidProperties.diw(),
+                ),
+                Process(
+                    arm_id=0,
+                    flow_rate_ml_min=0.0,
+                    total_duration_s=1.0,
+                    spin_params=SpinParams(mode="Simple", rpm=1000.0),
+                    steps=[],
+                    fluid=FluidProperties.diw(),
+                ),
+            ],
+        )
+        tl_cd = build_kinematics_timeline(center_or_dry, machine, cfg)
+        runs = [iv for iv in tl_cd.intervals if iv.state == ArmState.RUNNING_PROCESS]
+        assert (
+            recommended_kinematic_substeps(
+                tl_cd, runs[0].t_start_s + 0.1, 0.0833, max_dt_s=0.02, sigma_m=0.005
+            )
+            == 5
+        )
+        assert (
+            recommended_kinematic_substeps(
+                tl_cd, runs[1].t_start_s + 0.1, 0.0833, max_dt_s=0.02, sigma_m=0.005
+            )
+            == 5
+        )
