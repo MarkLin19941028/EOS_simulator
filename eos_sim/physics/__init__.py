@@ -1,0 +1,34 @@
+"""Continuum thin-film physics solvers and simulation runner."""
+
+from eos_sim.physics.film_solver import ContinuumFilmSolver, FilmSolverState
+from eos_sim.physics.radial import (
+    RadialProfile,
+    WaferGrid,
+    build_wafer_grid,
+    compute_radial_profile,
+)
+from eos_sim.physics.runner import (
+    CoupledPhysicsModule,
+    FilmKeyframe,
+    MassBalanceSummary,
+    SimulationResult,
+    TimeSeriesDiagnostics,
+    compute_dry_out_front,
+    run_simulation,
+)
+
+__all__ = [
+    "ContinuumFilmSolver",
+    "CoupledPhysicsModule",
+    "FilmKeyframe",
+    "FilmSolverState",
+    "MassBalanceSummary",
+    "RadialProfile",
+    "SimulationResult",
+    "TimeSeriesDiagnostics",
+    "WaferGrid",
+    "build_wafer_grid",
+    "compute_dry_out_front",
+    "compute_radial_profile",
+    "run_simulation",
+]

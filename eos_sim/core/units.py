@@ -113,3 +113,13 @@ def per_mm_to_per_m(value_per_mm: float) -> float:
 def per_m_to_per_mm(value_per_m: float) -> float:
     """Convert inverse-length parameter from 1/m to 1/mm."""
     return float(value_per_m) / _MM_PER_M
+
+
+def m3_to_ml(volume_m3: float) -> float:
+    """Convert volume from cubic meters to milliliters."""
+    return float(volume_m3) * _ML_PER_M3
+
+
+def ml_to_m3(volume_ml: float) -> float:
+    """Convert volume from milliliters to cubic meters."""
+    return float(volume_ml) / _ML_PER_M3

@@ -32,6 +32,21 @@ from eos_sim.core import (
     save_machine_config_json,
     save_recipe_json,
 )
+from eos_sim.physics import (
+    ContinuumFilmSolver,
+    CoupledPhysicsModule,
+    FilmKeyframe,
+    FilmSolverState,
+    MassBalanceSummary,
+    RadialProfile,
+    SimulationResult,
+    TimeSeriesDiagnostics,
+    WaferGrid,
+    build_wafer_grid,
+    compute_dry_out_front,
+    compute_radial_profile,
+    run_simulation,
+)
 
 __all__ = [
     "ArmState",
@@ -64,4 +79,17 @@ __all__ = [
     "parse_legacy_recipe_text",
     "save_machine_config_json",
     "save_recipe_json",
+    "ContinuumFilmSolver",
+    "CoupledPhysicsModule",
+    "FilmKeyframe",
+    "FilmSolverState",
+    "MassBalanceSummary",
+    "RadialProfile",
+    "SimulationResult",
+    "TimeSeriesDiagnostics",
+    "WaferGrid",
+    "build_wafer_grid",
+    "compute_dry_out_front",
+    "compute_radial_profile",
+    "run_simulation",
 ]
