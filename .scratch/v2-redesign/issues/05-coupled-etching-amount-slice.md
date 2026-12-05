@@ -4,8 +4,8 @@
 
 **Blocked by:** 02: 2D Continuum Thin-Film and Spin-Dry Solver, 03: Streamlit Recipe Editor and Interactive Film / Spin-Dry Explorer
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 透過 `run_simulation` 驗證 Etching Amount 具有嚴格 `dt` 收斂／無關性，且高轉速／高流量標度趨勢合理（建議以 `/tdd` 先鎖定測試契約）
-- [ ] 僅使用連續液膜提供的物理場演化，不重跑離散流體粒子迴圈，且核心計算完全於多核心 Numba 中執行
-- [ ] Streamlit 介面可呈現 2D 蝕刻量熱圖、1D 徑向剖面、串流演化影片與 POR 基準相對比較結果
+- [x] 透過 `run_simulation` 驗證 Etching Amount 具有嚴格 `dt` 收斂／無關性，且高轉速／高流量標度趨勢合理（建議以 `/tdd` 先鎖定測試契約）
+- [x] 僅使用連續液膜提供的物理場演化，不重跑離散流體粒子迴圈，且核心計算完全於多核心 Numba 中執行
+- [x] Streamlit 介面可呈現 2D 蝕刻量熱圖、1D 徑向剖面、串流演化影片與 POR 基準相對比較結果

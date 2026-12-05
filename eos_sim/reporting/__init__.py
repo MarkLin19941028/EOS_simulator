@@ -6,6 +6,7 @@ from eos_sim.reporting.comparison import (
     FieldUniformityStats,
     MetricSpec,
     PORComparisonReport,
+    available_metrics_for_results,
     build_valid_wafer_mask,
     compare_fields_against_por,
     compare_simulation_results,
@@ -16,14 +17,19 @@ from eos_sim.reporting.comparison import (
 from eos_sim.reporting.export import (
     export_comparison_radial_csv,
     export_comparison_summary_csv,
+    export_etching_radial_csv,
     export_radial_profile_csv,
     export_time_series_csv,
+    render_etching_summary_png,
     render_film_summary_png,
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobSnapshot, JobStatus
 from eos_sim.reporting.video_stream import (
+    StreamingEtchingVideoWriter,
     StreamingFilmVideoWriter,
+    export_etching_video,
     export_simulation_video,
+    write_etching_keyframes_to_mp4,
     write_keyframes_to_mp4,
 )
 
@@ -36,18 +42,24 @@ __all__ = [
     "MetricSpec",
     "PORComparisonReport",
     "SUPPORTED_METRICS",
+    "StreamingEtchingVideoWriter",
     "StreamingFilmVideoWriter",
+    "available_metrics_for_results",
     "build_valid_wafer_mask",
     "compare_fields_against_por",
     "compare_simulation_results",
     "compute_uniformity_stats",
     "export_comparison_radial_csv",
     "export_comparison_summary_csv",
+    "export_etching_radial_csv",
+    "export_etching_video",
     "export_radial_profile_csv",
     "export_simulation_video",
     "export_time_series_csv",
     "extract_result_field",
+    "render_etching_summary_png",
     "render_film_summary_png",
     "validate_grid_alignment",
+    "write_etching_keyframes_to_mp4",
     "write_keyframes_to_mp4",
 ]

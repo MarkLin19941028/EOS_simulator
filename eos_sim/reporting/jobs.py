@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ProcessPoolExecutor
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 import json
@@ -16,8 +16,12 @@ import uuid
 from eos_sim.core.config import SimConfig
 from eos_sim.core.kinematics import build_kinematics_timeline
 from eos_sim.core.models import MachineConfig, Recipe
-from eos_sim.physics.runner import FilmKeyframe, SimulationResult, run_simulation
-from eos_sim.reporting.video_stream import StreamingFilmVideoWriter
+from eos_sim.physics.etching import EtchingModule
+from eos_sim.physics.runner import CoupledPhysicsModule, FilmKeyframe, SimulationResult, run_simulation
+from eos_sim.reporting.video_stream import (
+    StreamingEtchingVideoWriter,
+    StreamingFilmVideoWriter,
+)
 
 
 class JobStatus(str, Enum):
@@ -41,6 +45,7 @@ class JobSnapshot:
     finished_at: float | None = None
     error: str | None = None
     video_path: Path | None = None
+    etching_video_path: Path | None = None
     progress: float = 0.0
 
 
@@ -51,6 +56,7 @@ class _JobEntry:
     submitted_at: float
     future: Future[SimulationResult]
     video_path: Path | None
+    etching_video_path: Path | None
     progress_path: Path | None
     status: JobStatus = JobStatus.PENDING
     finished_at: float | None = None
@@ -72,6 +78,9 @@ def _run_simulation_worker(
     video_vmax_um: float = 100.0,
     record_keyframes: bool = True,
     progress_file_path: str | None = None,
+    enable_etching: bool = False,
+    output_etching_video_path: str | None = None,
+    etching_video_vmax: float | None = None,
 ) -> SimulationResult:
     """Top-level picklable worker executed inside ProcessPoolExecutor."""
     total_duration_s = max(
@@ -80,23 +89,45 @@ def _run_simulation_worker(
     prog_path = Path(progress_file_path) if progress_file_path is not None else None
     last_prog_write = 0.0
 
-    writer_cm: AbstractContextManager[StreamingFilmVideoWriter | None]
-    if output_video_path is not None:
-        writer_cm = StreamingFilmVideoWriter(
-            output_video_path,
-            fps=sim_config.output_fps,
-            frame_size=video_frame_size,
-            wafer_radius_mm=machine_config.wafer.radius_mm,
-            vmax_um=video_vmax_um,
-        )
-    else:
-        writer_cm = nullcontext(None)
+    with ExitStack() as stack:
+        film_writer: StreamingFilmVideoWriter | None = None
+        if output_video_path is not None:
+            film_writer = stack.enter_context(
+                StreamingFilmVideoWriter(
+                    output_video_path,
+                    fps=sim_config.output_fps,
+                    frame_size=video_frame_size,
+                    wafer_radius_mm=machine_config.wafer.radius_mm,
+                    vmax_um=video_vmax_um,
+                )
+            )
 
-    with writer_cm as writer:
+        etch_writer: StreamingEtchingVideoWriter | None = None
+        if output_etching_video_path is not None:
+            etch_writer = stack.enter_context(
+                StreamingEtchingVideoWriter(
+                    output_etching_video_path,
+                    fps=sim_config.output_fps,
+                    frame_size=video_frame_size,
+                    wafer_radius_mm=machine_config.wafer.radius_mm,
+                    vmax_etch=etching_video_vmax,
+                )
+            )
+
+        modules: list[CoupledPhysicsModule] = []
+        if enable_etching or etch_writer is not None:
+            modules.append(
+                EtchingModule(
+                    record_keyframes=record_keyframes,
+                    frame_callback=etch_writer.on_frame if etch_writer is not None else None,
+                    frame_callback_fps=sim_config.output_fps,
+                )
+            )
+
         def _on_frame(kf: FilmKeyframe) -> None:
             nonlocal last_prog_write
-            if writer is not None:
-                writer.on_frame(kf)
+            if film_writer is not None:
+                film_writer.on_frame(kf)
             if prog_path is not None:
                 now = time.monotonic()
                 if now - last_prog_write >= 0.2 or kf.time_s >= total_duration_s - 1.0e-9:
@@ -104,11 +135,12 @@ def _run_simulation_worker(
                     prog_path.write_text(json.dumps({"progress": frac}), encoding="utf-8")
                     last_prog_write = now
 
-        need_callback = (writer is not None) or (prog_path is not None)
+        need_callback = (film_writer is not None) or (prog_path is not None)
         return run_simulation(
             recipe,
             machine_config,
             sim_config,
+            modules=modules or None,
             dt_macro_s=dt_macro_s,
             initial_film_thickness_um=initial_film_thickness_um,
             initial_freshness=initial_freshness,
@@ -151,11 +183,17 @@ class BackgroundJobManager:
         video_frame_size: tuple[int, int] = (720, 720),
         video_vmax_um: float = 100.0,
         record_keyframes: bool = True,
+        enable_etching: bool = False,
+        output_etching_video_path: str | Path | None = None,
+        etching_video_vmax: float | None = None,
     ) -> str:
         """Submit a simulation job to run asynchronously and return its job_id."""
         machine = machine_config if machine_config is not None else MachineConfig.eos()
         cfg = sim_config if sim_config is not None else SimConfig()
         vid_path = Path(output_video_path) if output_video_path is not None else None
+        etch_vid_path = (
+            Path(output_etching_video_path) if output_etching_video_path is not None else None
+        )
         job_id = uuid.uuid4().hex[:12]
         progress_path = self._progress_dir / f"{job_id}.json"
 
@@ -172,6 +210,9 @@ class BackgroundJobManager:
             video_vmax_um=video_vmax_um,
             record_keyframes=record_keyframes,
             progress_file_path=str(progress_path),
+            enable_etching=enable_etching,
+            output_etching_video_path=str(etch_vid_path) if etch_vid_path is not None else None,
+            etching_video_vmax=etching_video_vmax,
         )
 
         entry = _JobEntry(
@@ -180,6 +221,7 @@ class BackgroundJobManager:
             submitted_at=time.time(),
             future=future,
             video_path=vid_path,
+            etching_video_path=etch_vid_path,
             progress_path=progress_path,
         )
         with self._lock:
@@ -229,6 +271,7 @@ class BackgroundJobManager:
             finished_at=entry.finished_at,
             error=entry.error,
             video_path=entry.video_path,
+            etching_video_path=entry.etching_video_path,
             progress=entry.progress,
         )
 

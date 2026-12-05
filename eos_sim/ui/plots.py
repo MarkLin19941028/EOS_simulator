@@ -8,6 +8,7 @@ import numpy as np
 import plotly.graph_objects as go  # type: ignore[import-untyped]
 
 from eos_sim.core.units import m_to_mm
+from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.radial import RadialProfile, WaferGrid
 from eos_sim.physics.runner import FilmKeyframe, TimeSeriesDiagnostics
 from eos_sim.reporting.comparison import CandidateComparison, PORComparisonReport
@@ -355,6 +356,75 @@ def build_multi_recipe_radial_figure(
     return fig
 
 
+def _add_wafer_overlays_and_layout(
+    fig: go.Figure,
+    grid: WaferGrid,
+    *,
+    title: str,
+    nozzle_pos_wafer_mm: tuple[float, float] | None = None,
+    edge_exclusion_mm: float = 0.0,
+    ee_line_color: str = "rgba(255, 165, 0, 0.85)",
+    nozzle_color: str = "#00d4ff",
+    height: int = 520,
+) -> None:
+    """Add wafer perimeter, optional edge-exclusion ring, nozzle marker, and square axes."""
+    r_mm = m_to_mm(grid.wafer_radius_m)
+    theta = np.linspace(0.0, 2.0 * np.pi, 181)
+    fig.add_trace(
+        go.Scatter(
+            x=r_mm * np.cos(theta),
+            y=r_mm * np.sin(theta),
+            mode="lines",
+            line={"color": "rgba(220, 225, 235, 0.75)", "width": 1.5},
+            hoverinfo="skip",
+            name="Wafer Edge",
+        )
+    )
+
+    if edge_exclusion_mm > 0.0:
+        valid_r_mm = max(0.0, r_mm - edge_exclusion_mm)
+        fig.add_trace(
+            go.Scatter(
+                x=valid_r_mm * np.cos(theta),
+                y=valid_r_mm * np.sin(theta),
+                mode="lines",
+                line={"color": ee_line_color, "width": 1.5, "dash": "dash"},
+                hoverinfo="skip",
+                name=f"Edge Exclusion ({edge_exclusion_mm:.1f} mm)",
+            )
+        )
+
+    if nozzle_pos_wafer_mm is not None:
+        nx, ny = nozzle_pos_wafer_mm
+        fig.add_trace(
+            go.Scatter(
+                x=[nx],
+                y=[ny],
+                mode="markers",
+                marker={"size": 11, "color": nozzle_color, "line": {"color": "#ffffff", "width": 2}},
+                name="Active Nozzle",
+                hovertemplate="Nozzle (wafer frame)<br>x: %{x:.1f} mm<br>y: %{y:.1f} mm<extra></extra>",
+            )
+        )
+
+    fig.update_layout(
+        title=title,
+        xaxis={
+            "title": "Wafer X (mm)",
+            "range": [-r_mm * 1.05, r_mm * 1.05],
+            "constrain": "domain",
+        },
+        yaxis={
+            "title": "Wafer Y (mm)",
+            "range": [-r_mm * 1.05, r_mm * 1.05],
+            "scaleanchor": "x",
+            "scaleratio": 1.0,
+        },
+        height=height,
+        margin={"l": 50, "r": 30, "t": 55, "b": 50},
+    )
+
+
 def build_diff_map_2d_figure(
     report: PORComparisonReport,
     candidate_name: str,
@@ -365,7 +435,6 @@ def build_diff_map_2d_figure(
     """Build an interactive diverging 2D spatial diff heatmap (Candidate - POR)."""
     comp = report.get_candidate(candidate_name)
     grid = report.grid
-    r_mm = m_to_mm(grid.wafer_radius_m)
     x_mm = grid.x_1d_mm
     y_mm = grid.y_1d_mm
 
@@ -398,49 +467,72 @@ def build_diff_map_2d_figure(
             name=f"{comp.recipe_name} - {report.por_name}",
         )
     )
-
-    theta = np.linspace(0.0, 2.0 * np.pi, 181)
-    fig.add_trace(
-        go.Scatter(
-            x=r_mm * np.cos(theta),
-            y=r_mm * np.sin(theta),
-            mode="lines",
-            line={"color": "rgba(100, 116, 139, 0.8)", "width": 1.5},
-            hoverinfo="skip",
-            name="Wafer Edge",
-        )
-    )
-
-    if report.edge_exclusion_mm > 0.0:
-        valid_r_mm = max(0.0, r_mm - report.edge_exclusion_mm)
-        fig.add_trace(
-            go.Scatter(
-                x=valid_r_mm * np.cos(theta),
-                y=valid_r_mm * np.sin(theta),
-                mode="lines",
-                line={"color": "rgba(234, 88, 12, 0.85)", "width": 1.5, "dash": "dash"},
-                hoverinfo="skip",
-                name=f"Edge Exclusion ({report.edge_exclusion_mm:.1f} mm)",
-            )
-        )
-
-    fig.update_layout(
+    _add_wafer_overlays_and_layout(
+        fig,
+        grid,
         title=(
             f"2D Spatial Diff: {comp.recipe_name} − {report.por_name} "
             f"({report.metric_label})"
         ),
-        xaxis={
-            "title": "Wafer X (mm)",
-            "range": [-r_mm * 1.05, r_mm * 1.05],
-            "constrain": "domain",
-        },
-        yaxis={
-            "title": "Wafer Y (mm)",
-            "range": [-r_mm * 1.05, r_mm * 1.05],
-            "scaleanchor": "x",
-            "scaleratio": 1.0,
-        },
-        height=520,
-        margin={"l": 50, "r": 30, "t": 55, "b": 50},
+        edge_exclusion_mm=report.edge_exclusion_mm,
+        ee_line_color="rgba(234, 88, 12, 0.85)",
+    )
+    return fig
+
+
+def build_etching_heatmap_figure(
+    field_2d: np.ndarray,
+    grid: WaferGrid,
+    *,
+    title: str = "2D Etching Amount",
+    vmax: float | None = None,
+    nozzle_pos_wafer_mm: tuple[float, float] | None = None,
+    edge_exclusion_mm: float = 0.0,
+) -> go.Figure:
+    """Build an interactive 2D Etching Amount wafer heatmap with edge/nozzle overlays."""
+    z_masked = np.where(grid.wafer_mask, np.asarray(field_2d, dtype=np.float64), np.nan)
+    fig = go.Figure()
+    fig.add_trace(
+        go.Heatmap(
+            x=grid.x_1d_mm,
+            y=grid.y_1d_mm,
+            z=z_masked,
+            colorscale="Plasma",
+            zmin=0.0,
+            zmax=vmax,
+            colorbar={"title": "Etching (a.u.)"},
+            hovertemplate="x: %{x:.1f} mm<br>y: %{y:.1f} mm<br>etch: %{z:.4g}<extra></extra>",
+            name="Etching Amount",
+        )
+    )
+    _add_wafer_overlays_and_layout(
+        fig,
+        grid,
+        title=title,
+        nozzle_pos_wafer_mm=nozzle_pos_wafer_mm,
+        edge_exclusion_mm=edge_exclusion_mm,
+    )
+    return fig
+
+
+def build_etching_evolution_figure(etch_result: EtchingResult) -> go.Figure:
+    """Build an interactive time-series plot of cumulative mean Etching Amount."""
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=etch_result.time_s,
+            y=etch_result.mean_etch_history,
+            mode="lines",
+            line={"color": "#d97706", "width": 2.5},
+            name="Mean Etching Amount",
+            hovertemplate="t: %{x:.2f} s<br>Mean Etch: %{y:.4g}<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        title="Cumulative Mean Etching Evolution",
+        xaxis_title="Time (s)",
+        yaxis_title="Mean Etching Amount (a.u.)",
+        height=380,
+        margin={"l": 50, "r": 25, "t": 45, "b": 45},
     )
     return fig

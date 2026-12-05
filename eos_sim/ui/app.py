@@ -29,22 +29,29 @@ from eos_sim.core.recipe_io import (
     parse_legacy_recipe_text,
     save_recipe_json,
 )
+from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.runner import SimulationResult
 from eos_sim.reporting.comparison import (
     SUPPORTED_METRICS,
+    available_metrics_for_results,
     compare_simulation_results,
+    compute_uniformity_stats,
     validate_grid_alignment,
 )
 from eos_sim.reporting.export import (
     export_comparison_radial_csv,
     export_comparison_summary_csv,
+    export_etching_radial_csv,
     export_radial_profile_csv,
     export_time_series_csv,
+    render_etching_summary_png,
     render_film_summary_png,
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobStatus
 from eos_sim.ui.plots import (
     build_diff_map_2d_figure,
+    build_etching_evolution_figure,
+    build_etching_heatmap_figure,
     build_film_heatmap_figure,
     build_multi_recipe_radial_figure,
     build_radial_profile_figure,
@@ -119,6 +126,18 @@ def _init_session_state() -> None:
         st.session_state.comparison_pending_jobs = {}
     if "comparison_job_errors" not in st.session_state:
         st.session_state.comparison_job_errors = []
+    if "etching_job_id" not in st.session_state:
+        st.session_state.etching_job_id = None
+    if "etching_job_error" not in st.session_state:
+        st.session_state.etching_job_error = None
+    if "latest_etching_result" not in st.session_state:
+        st.session_state.latest_etching_result = None
+    if "latest_etching_video_path" not in st.session_state:
+        st.session_state.latest_etching_video_path = None
+    if "etching_exported_key" not in st.session_state:
+        st.session_state.etching_exported_key = None
+    if "etching_exported_files" not in st.session_state:
+        st.session_state.etching_exported_files = {}
 
 
 def _register_library_result(res: SimulationResult) -> str:
@@ -678,6 +697,267 @@ def _render_film_explorer_page() -> None:
         st.video(str(st.session_state.latest_video_path))
 
 
+def _ensure_cached_etching_exports(result: SimulationResult, out_dir: Path) -> dict[str, Path]:
+    """Generate Etching CSV and OO PNG artifacts once per SimulationResult."""
+    res_key = id(result)
+    if st.session_state.etching_exported_key == res_key and st.session_state.etching_exported_files:
+        return dict(st.session_state.etching_exported_files)
+    files = {
+        "etch_csv": export_etching_radial_csv(out_dir / "etching_radial.csv", result),
+        "etch_png": render_etching_summary_png(out_dir / "etching_summary.png", result),
+    }
+    st.session_state.etching_exported_key = res_key
+    st.session_state.etching_exported_files = files
+    return files
+
+
+def _submit_etching_job(
+    mgr: BackgroundJobManager,
+    recipe: Recipe,
+    machine: MachineConfig,
+    cfg: SimConfig,
+    mp4_target: Path | None,
+) -> None:
+    """Submit a background Etching simulation job and trigger rerun."""
+    st.session_state.etching_job_error = None
+    job_id = mgr.submit_simulation(
+        recipe,
+        machine,
+        cfg,
+        initial_film_thickness_um=float(st.session_state.initial_film_um),
+        enable_etching=True,
+        output_etching_video_path=mp4_target,
+    )
+    st.session_state.etching_job_id = job_id
+    st.rerun()
+
+
+def _render_etching_explorer_page() -> None:
+    st.header("Etching Amount Explorer")
+    mgr = get_job_manager()
+    recipe: Recipe = st.session_state.recipe
+    machine: MachineConfig = st.session_state.machine_config
+    cfg: SimConfig = st.session_state.sim_config
+
+    with st.expander("Etching Core Physical Parameters (5 Master Controls)", expanded=True):
+        ec1, ec2, ec3, ec4, ec5 = st.columns(5)
+        with ec1:
+            cfg.etching_global_scale = float(
+                st.number_input(
+                    "Global Scale",
+                    min_value=1.0e-4,
+                    max_value=100.0,
+                    value=float(cfg.etching_global_scale),
+                    format="%.4g",
+                    key="etch_global_scale",
+                )
+            )
+        with ec2:
+            cfg.etching_tau_s = float(
+                st.number_input(
+                    "Chem Aging Tau (s)",
+                    min_value=1.0e-3,
+                    max_value=50.0,
+                    value=float(cfg.etching_tau_s),
+                    format="%.4g",
+                    key="etch_tau_s",
+                )
+            )
+        with ec3:
+            cfg.etching_saturation_thickness_um = float(
+                st.number_input(
+                    "Saturation h (um)",
+                    min_value=0.1,
+                    max_value=1000.0,
+                    value=float(cfg.etching_saturation_thickness_um),
+                    format="%.4g",
+                    key="etch_sat_h",
+                )
+            )
+        with ec4:
+            cfg.etching_shear_coeff = float(
+                st.number_input(
+                    "Shear Coeff (1/Pa)",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=float(cfg.etching_shear_coeff),
+                    format="%.4g",
+                    key="etch_shear_coeff",
+                )
+            )
+        with ec5:
+            cfg.etching_impingement_bonus = float(
+                st.number_input(
+                    "Impingement Bonus",
+                    min_value=1.0,
+                    max_value=50.0,
+                    value=float(cfg.etching_impingement_bonus),
+                    format="%.4g",
+                    key="etch_imp_bonus",
+                )
+            )
+        st.session_state.sim_config = cfg
+
+    active_id: str | None = st.session_state.etching_job_id
+    active_snap = mgr.get_status(active_id) if active_id is not None else None
+    is_running = active_snap is not None and active_snap.status in (
+        JobStatus.PENDING,
+        JobStatus.RUNNING,
+    )
+
+    c_stream, c_run, c_stat = st.columns([1.2, 1.4, 2.4])
+    with c_stream:
+        stream_mp4 = st.checkbox("Stream Etching MP4", value=True, key="etch_stream_mp4")
+    with c_run:
+        if st.button("Run Etching Simulation", type="primary", disabled=is_running):
+            out_dir: Path = st.session_state.export_dir
+            safe_name = _sanitize_filename(recipe.name)
+            mp4_target = out_dir / f"{safe_name}_etching.mp4" if stream_mp4 else None
+            _submit_etching_job(mgr, recipe, machine, cfg, mp4_target)
+
+    @st.fragment(run_every="1s")
+    def _poll_etching_job() -> None:
+        jid: str | None = st.session_state.etching_job_id
+        if jid is None:
+            return
+        snap = mgr.get_status(jid)
+        if snap.status in (JobStatus.PENDING, JobStatus.RUNNING):
+            st.progress(snap.progress, text=f"Etching Job `{jid}` ({snap.recipe_name}): {snap.status.value}")
+        elif snap.status == JobStatus.COMPLETED:
+            res = mgr.get_result(jid)
+            if res is not None and st.session_state.latest_etching_result is not res:
+                st.session_state.latest_etching_result = res
+                st.session_state.latest_etching_video_path = snap.etching_video_path
+                st.session_state.etching_exported_key = None
+                st.session_state.etching_job_id = None
+                _register_library_result(res)
+                st.rerun()
+        elif snap.status in (JobStatus.FAILED, JobStatus.CANCELLED):
+            st.session_state.etching_job_error = f"Etching job `{jid}` failed: {snap.error}"
+            st.session_state.etching_job_id = None
+            st.rerun()
+
+    with c_stat:
+        _poll_etching_job()
+
+    if st.session_state.etching_job_error:
+        st.error(st.session_state.etching_job_error)
+
+    result: SimulationResult | None = st.session_state.latest_etching_result
+    etch_res = result.module_outputs.get("etching") if result is not None else None
+    if result is None or not isinstance(etch_res, EtchingResult):
+        st.info("Configure your recipe & Etching parameters and click **Run Etching Simulation**.")
+        return
+
+    stats = compute_uniformity_stats(
+        etch_res.final_etch_amount,
+        result.grid,
+        edge_exclusion_mm=cfg.edge_exclusion_mm,
+    )
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Mean Etching (Valid)", f"{stats.mean:.4g} a.u.")
+    k2.metric("Max Etching (Valid)", f"{stats.max_val:.4g} a.u.")
+    k3.metric("Non-Uniformity (NU%)", "N/A" if np.isnan(stats.nu_pct) else f"{stats.nu_pct:.2f}%")
+    k4.metric(
+        "3-Sigma (%)",
+        "N/A" if np.isnan(stats.three_sigma_pct) else f"{stats.three_sigma_pct:.2f}%",
+    )
+
+    st.subheader("Interactive Time Scrubber & 2D Etching Amount")
+    if etch_res.keyframes:
+        max_idx = len(etch_res.keyframes) - 1
+        kf_idx = (
+            st.slider(
+                "Etching Time Scrubber (Keyframe Index)",
+                min_value=0,
+                max_value=max_idx,
+                value=max_idx,
+                key="etch_kf_slider",
+            )
+            if max_idx > 0
+            else 0
+        )
+        kf = etch_res.keyframes[kf_idx]
+        vmax_global = max(
+            1.0e-6, float(max(np.max(k.etch_amount) for k in etch_res.keyframes))
+        )
+        fig_2d = build_etching_heatmap_figure(
+            kf.etch_amount,
+            result.grid,
+            title=(
+                f"2D Etching Amount — t = {kf.time_s:.2f} s | "
+                f"{kf.rpm:.0f} RPM | Mean {kf.mean_etch_amount:.4g}"
+            ),
+            vmax=vmax_global,
+            nozzle_pos_wafer_mm=kf.nozzle_pos_wafer_mm,
+            edge_exclusion_mm=cfg.edge_exclusion_mm,
+        )
+    else:
+        fig_2d = build_etching_heatmap_figure(
+            etch_res.final_etch_amount,
+            result.grid,
+            title=f"2D Etching Amount — {result.recipe_name}",
+            edge_exclusion_mm=cfg.edge_exclusion_mm,
+        )
+    st.plotly_chart(fig_2d, use_container_width=True)
+
+    p1, p2 = st.columns(2)
+    with p1:
+        st.plotly_chart(
+            build_radial_profile_figure(
+                etch_res.radial_etch_amount,
+                title="1D Radial Etching Amount Profile",
+                y_label="Etching Amount (a.u.)",
+            ),
+            use_container_width=True,
+        )
+    with p2:
+        st.plotly_chart(
+            build_etching_evolution_figure(etch_res),
+            use_container_width=True,
+        )
+
+    st.divider()
+    st.subheader("Etching Exports (CSV / OO PNG / Streaming MP4)")
+    out_dir = st.session_state.export_dir
+    files = _ensure_cached_etching_exports(result, out_dir)
+    safe_res_name = _sanitize_filename(result.recipe_name)
+
+    e1, e2, e3 = st.columns(3)
+    with e1:
+        st.download_button(
+            "Download Etching Radial CSV",
+            data=files["etch_csv"].read_bytes(),
+            file_name=f"{safe_res_name}_etching_radial.csv",
+            mime="text/csv",
+        )
+    with e2:
+        st.download_button(
+            "Download Etching Summary PNG",
+            data=files["etch_png"].read_bytes(),
+            file_name=f"{safe_res_name}_etching_summary.png",
+            mime="image/png",
+        )
+    with e3:
+        vid_path: Path | None = st.session_state.latest_etching_video_path
+        if vid_path is not None and vid_path.exists():
+            st.download_button(
+                "Download Etching MP4",
+                data=vid_path.read_bytes(),
+                file_name=vid_path.name,
+                mime="video/mp4",
+            )
+        elif st.button("Stream Etching MP4 Now", disabled=is_running):
+            mp4_target = out_dir / f"{safe_res_name}_etching.mp4"
+            _submit_etching_job(mgr, recipe, machine, cfg, mp4_target)
+
+    if (
+        st.session_state.latest_etching_video_path is not None
+        and Path(st.session_state.latest_etching_video_path).exists()
+    ):
+        st.video(str(st.session_state.latest_etching_video_path))
+
+
 def _format_pct_delta(val: float) -> str:
     if np.isnan(val):
         return "N/A"
@@ -692,6 +972,11 @@ def _render_por_comparison_page() -> None:
     cfg: SimConfig = st.session_state.sim_config
 
     with st.expander("Run or Load Recipes into Comparison Library", expanded=True):
+        include_etching = st.checkbox(
+            "Include Coupled Etching Module for runs",
+            value=True,
+            key="cmp_include_etching",
+        )
         c_cur, c_up = st.columns([1.2, 2.0])
         with c_cur:
             if st.button("Run Current Editor Recipe & Add", type="primary"):
@@ -702,6 +987,7 @@ def _render_por_comparison_page() -> None:
                     cfg,
                     initial_film_thickness_um=float(st.session_state.initial_film_um),
                     record_keyframes=False,
+                    enable_etching=include_etching,
                 )
                 st.session_state.comparison_pending_jobs[jid] = recipe.name
                 st.rerun()
@@ -725,6 +1011,7 @@ def _render_por_comparison_page() -> None:
                             cfg,
                             initial_film_thickness_um=float(st.session_state.initial_film_um),
                             record_keyframes=False,
+                            enable_etching=include_etching,
                         )
                         st.session_state.comparison_pending_jobs[jid] = bundle.recipe.name
                     except Exception as exc:  # noqa: BLE001
@@ -802,8 +1089,35 @@ def _render_por_comparison_page() -> None:
     with ctrl1:
         por_name = str(st.selectbox("POR Baseline Recipe", options=lib_names, index=default_por_idx))
         st.session_state.por_recipe_name = por_name
+
+    por_result = library[por_name]
+    aligned_candidates: list[str] = []
+    mismatched_names: list[str] = []
+    for name, res in library.items():
+        if name == por_name:
+            continue
+        try:
+            validate_grid_alignment(por_result.grid, res.grid)
+            aligned_candidates.append(name)
+        except ValueError:
+            mismatched_names.append(name)
+
+    if mismatched_names:
+        st.warning(
+            "Excluded recipes with mismatched grid resolution or wafer radius relative to "
+            f"POR `{por_name}`: {', '.join(mismatched_names)}"
+        )
+
+    selected_cands = st.multiselect(
+        "Candidate Recipes to Compare",
+        options=aligned_candidates,
+        default=aligned_candidates,
+    )
+
+    results_for_report = [por_result] + [library[name] for name in selected_cands]
+    metric_keys = available_metrics_for_results(results_for_report)
+
     with ctrl2:
-        metric_keys = list(SUPPORTED_METRICS.keys())
         metric_key = str(
             st.selectbox(
                 "Comparison Metric",
@@ -834,31 +1148,6 @@ def _render_por_comparison_page() -> None:
             )
         )
 
-    por_result = library[por_name]
-    aligned_candidates: list[str] = []
-    mismatched_names: list[str] = []
-    for name, res in library.items():
-        if name == por_name:
-            continue
-        try:
-            validate_grid_alignment(por_result.grid, res.grid)
-            aligned_candidates.append(name)
-        except ValueError:
-            mismatched_names.append(name)
-
-    if mismatched_names:
-        st.warning(
-            "Excluded recipes with mismatched grid resolution or wafer radius relative to "
-            f"POR `{por_name}`: {', '.join(mismatched_names)}"
-        )
-
-    selected_cands = st.multiselect(
-        "Candidate Recipes to Compare",
-        options=aligned_candidates,
-        default=aligned_candidates,
-    )
-
-    results_for_report = [por_result] + [library[name] for name in selected_cands]
     report = compare_simulation_results(
         results_for_report,
         por_name=por_name,
@@ -948,6 +1237,7 @@ def main() -> None:
         options=[
             "Recipe & Machine Editor",
             "Film & Spin-Dry Explorer",
+            "Etching Amount Explorer",
             "POR Comparison & 2D Diff",
         ],
         index=0,
@@ -957,6 +1247,8 @@ def main() -> None:
         _render_recipe_editor_page()
     elif page == "Film & Spin-Dry Explorer":
         _render_film_explorer_page()
+    elif page == "Etching Amount Explorer":
+        _render_etching_explorer_page()
     else:
         _render_por_comparison_page()
 

@@ -14,6 +14,7 @@ import pytest
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import FluidProperties, MachineConfig, Process, Recipe, SpinParams, Step
 from eos_sim.core.units import m_to_mm
+from eos_sim.physics.etching import EtchingModule
 from eos_sim.physics.radial import build_wafer_grid, compute_radial_profile
 from eos_sim.physics.runner import run_simulation
 from eos_sim.reporting.comparison import (
@@ -21,6 +22,7 @@ from eos_sim.reporting.comparison import (
     CandidateComparison,
     FieldUniformityStats,
     PORComparisonReport,
+    available_metrics_for_results,
     build_valid_wafer_mask,
     compare_fields_against_por,
     compare_simulation_results,
@@ -216,7 +218,11 @@ class TestSimulationComparisonAndExports:
             "wall_shear_pa",
             "chemical_freshness",
             "velocity_mag_m_s",
+            "etching_amount",
         }
+        assert "etching_amount" not in available_metrics_for_results([res_por, res_hi])
+        with pytest.raises(ValueError, match="etching"):
+            extract_result_field(res_por, "etching_amount")
         field, spec = extract_result_field(res_por, "film_thickness_um")
         assert spec.unit == "um"
         assert field.shape == (40, 40)
@@ -262,6 +268,43 @@ class TestSimulationComparisonAndExports:
         assert "radius_mm" in r_rows[0]
         assert "Cand_900RPM_norm_to_por" in r_rows[0]
         assert "Cand_900RPM_diff" in r_rows[0]
+
+    def test_compare_etching_module_results(self) -> None:
+        def _make_recipe(name: str, flow: float) -> Recipe:
+            return Recipe(
+                name=name,
+                spin_dir="ccw",
+                processes=[
+                    Process(
+                        arm_id=1,
+                        flow_rate_ml_min=flow,
+                        total_duration_s=0.4,
+                        spin_params=SpinParams(mode="Simple", rpm=500.0),
+                        steps=[Step(pos=-30.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                        fluid=FluidProperties.dhf(),
+                    )
+                ],
+            )
+
+        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=5.0, edge_exclusion_mm=3.0)
+        res_por = run_simulation(
+            _make_recipe("POR_Etch", 800.0), MachineConfig.eos(), cfg, modules=[EtchingModule()]
+        )
+        res_hi = run_simulation(
+            _make_recipe("Cand_HiFlow", 2000.0), MachineConfig.eos(), cfg, modules=[EtchingModule()]
+        )
+        assert "etching_amount" in available_metrics_for_results([res_por, res_hi])
+
+        report = compare_simulation_results(
+            [res_por, res_hi],
+            por_name="POR_Etch",
+            metric_key="etching_amount",
+            edge_exclusion_mm=3.0,
+            interval_mm=5.0,
+        )
+        cand = report.get_candidate("Cand_HiFlow")
+        assert cand.mean_ratio_to_por > 1.0
+        assert cand.mean_delta_pct > 0.0
 
     def test_comparison_module_imports_zero_gui_frameworks(self) -> None:
         code = (

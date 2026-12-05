@@ -10,10 +10,13 @@ import pytest
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import FluidProperties, MachineConfig, Process, Recipe, SpinParams, Step
+from eos_sim.physics.etching import EtchingModule, EtchingResult
 from eos_sim.physics.runner import SimulationResult, run_simulation
 from eos_sim.reporting.comparison import compare_simulation_results
 from eos_sim.ui.plots import (
     build_diff_map_2d_figure,
+    build_etching_evolution_figure,
+    build_etching_heatmap_figure,
     build_film_heatmap_figure,
     build_multi_recipe_radial_figure,
     build_radial_profile_figure,
@@ -177,3 +180,75 @@ class TestPlotlyFigures:
         assert len(at.header) >= 1 and "POR Relative Comparison" in at.header[0].value
         assert len(at.metric) >= 6
         assert len(at.dataframe) >= 1
+
+    def test_etching_figures_and_streamlit_explorer_and_comparison(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=10.0, edge_exclusion_mm=3.0)
+        por_recipe = Recipe(
+            name="POR_Etch_UI",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1000.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=400.0),
+                    steps=[Step(pos=-40.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                    fluid=FluidProperties.dhf(),
+                )
+            ],
+        )
+        cand_recipe = Recipe(
+            name="Cand_Etch_UI",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1800.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=800.0),
+                    steps=[Step(pos=-40.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                    fluid=FluidProperties.dhf(),
+                )
+            ],
+        )
+        por_res = run_simulation(por_recipe, MachineConfig.eos(), cfg, modules=[EtchingModule()])
+        cand_res = run_simulation(cand_recipe, MachineConfig.eos(), cfg, modules=[EtchingModule()])
+        etch_res: EtchingResult = por_res.module_outputs["etching"]
+
+        hm_fig = build_etching_heatmap_figure(
+            etch_res.final_etch_amount,
+            por_res.grid,
+            edge_exclusion_mm=cfg.edge_exclusion_mm,
+        )
+        assert isinstance(hm_fig, go.Figure)
+        assert isinstance(hm_fig.data[0], go.Heatmap)
+        assert any("Edge Exclusion" in (t.name or "") for t in hm_fig.data)
+
+        ev_fig = build_etching_evolution_figure(etch_res)
+        assert isinstance(ev_fig, go.Figure)
+        assert len(ev_fig.data) == 1
+
+        at = AppTest.from_file(str(UI_APP_PATH), default_timeout=30.0)
+        at.run()
+        assert not at.exception
+
+        at.session_state["latest_etching_result"] = por_res
+        at.sidebar.radio[0].set_value("Etching Amount Explorer").run()
+        assert not at.exception
+        assert len(at.header) >= 1 and "Etching Amount Explorer" in at.header[0].value
+        assert len(at.metric) >= 4
+        assert len(at.slider) >= 1
+
+        at.session_state["simulation_library"] = {
+            por_res.recipe_name: por_res,
+            cand_res.recipe_name: cand_res,
+        }
+        at.session_state["por_recipe_name"] = por_res.recipe_name
+        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff").run()
+        assert not at.exception
+        metric_sb = next(sb for sb in at.selectbox if sb.label == "Comparison Metric")
+        assert "Etching Amount (a.u.)" in metric_sb.options
+        metric_sb.set_value("Etching Amount (a.u.)").run()
+        assert not at.exception

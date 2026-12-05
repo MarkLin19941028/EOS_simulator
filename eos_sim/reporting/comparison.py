@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
@@ -25,34 +25,71 @@ class MetricSpec:
     unit: str
 
 
-_METRIC_DEFS: tuple[tuple[str, str, str, str], ...] = (
-    ("film_thickness_um", "Liquid Film Thickness", "um", "final_film_thickness_um"),
-    ("wall_shear_pa", "Wall Shear Stress", "Pa", "final_wall_shear_pa"),
-    ("chemical_freshness", "Chemical Freshness", "-", "final_chemical_freshness"),
-    ("velocity_mag_m_s", "Velocity Magnitude", "m/s", "final_velocity_mag_m_s"),
-)
+@dataclass(frozen=True)
+class _MetricAccessor:
+    spec: MetricSpec
+    extractor: Callable[[SimulationResult], NDArray[np.float64]]
+    is_available: Callable[[SimulationResult], bool]
+
+
+def _extract_etching_field(result: SimulationResult) -> NDArray[np.float64]:
+    etch_res = result.module_outputs.get("etching")
+    if etch_res is None:
+        raise ValueError("SimulationResult does not include 'etching' module output")
+    return np.asarray(etch_res.final_etch_amount, dtype=np.float64)
+
+
+_METRIC_ACCESSORS: dict[str, _MetricAccessor] = {
+    "film_thickness_um": _MetricAccessor(
+        spec=MetricSpec(key="film_thickness_um", label="Liquid Film Thickness", unit="um"),
+        extractor=lambda r: np.asarray(r.final_film_thickness_um, dtype=np.float64),
+        is_available=lambda _r: True,
+    ),
+    "wall_shear_pa": _MetricAccessor(
+        spec=MetricSpec(key="wall_shear_pa", label="Wall Shear Stress", unit="Pa"),
+        extractor=lambda r: np.asarray(r.final_wall_shear_pa, dtype=np.float64),
+        is_available=lambda _r: True,
+    ),
+    "chemical_freshness": _MetricAccessor(
+        spec=MetricSpec(key="chemical_freshness", label="Chemical Freshness", unit="-"),
+        extractor=lambda r: np.asarray(r.final_chemical_freshness, dtype=np.float64),
+        is_available=lambda _r: True,
+    ),
+    "velocity_mag_m_s": _MetricAccessor(
+        spec=MetricSpec(key="velocity_mag_m_s", label="Velocity Magnitude", unit="m/s"),
+        extractor=lambda r: np.asarray(r.final_velocity_mag_m_s, dtype=np.float64),
+        is_available=lambda _r: True,
+    ),
+    "etching_amount": _MetricAccessor(
+        spec=MetricSpec(key="etching_amount", label="Etching Amount", unit="a.u."),
+        extractor=_extract_etching_field,
+        is_available=lambda r: "etching" in r.module_outputs,
+    ),
+}
 
 SUPPORTED_METRICS: dict[str, MetricSpec] = {
-    key: MetricSpec(key=key, label=label, unit=unit)
-    for key, label, unit, _ in _METRIC_DEFS
+    key: acc.spec for key, acc in _METRIC_ACCESSORS.items()
 }
 
-_RESULT_FIELD_ATTRS: dict[str, str] = {
-    key: attr for key, _, _, attr in _METRIC_DEFS
-}
+
+def available_metrics_for_results(results: Sequence[SimulationResult]) -> list[str]:
+    """Return metric keys available across every SimulationResult in results."""
+    return [
+        key
+        for key, acc in _METRIC_ACCESSORS.items()
+        if all(acc.is_available(res) for res in results)
+    ]
 
 
 def extract_result_field(
     result: SimulationResult, metric_key: str
 ) -> tuple[NDArray[np.float64], MetricSpec]:
     """Extract a named 2D output field and its metadata from a SimulationResult."""
-    spec = SUPPORTED_METRICS.get(metric_key)
-    attr_name = _RESULT_FIELD_ATTRS.get(metric_key)
-    if spec is None or attr_name is None:
+    acc = _METRIC_ACCESSORS.get(metric_key)
+    if acc is None:
         supported = ", ".join(sorted(SUPPORTED_METRICS))
         raise ValueError(f"Unknown metric_key {metric_key!r}; expected one of: {supported}")
-    field = np.asarray(getattr(result, attr_name), dtype=np.float64)
-    return field, spec
+    return acc.extractor(result), acc.spec
 
 
 @dataclass(frozen=True)

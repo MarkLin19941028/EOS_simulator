@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from eos_sim.core.units import m_to_mm
+from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.runner import SimulationResult
 from eos_sim.reporting.comparison import PORComparisonReport
 
@@ -218,4 +219,109 @@ def export_comparison_radial_csv(
                     ]
                 )
             writer.writerow(row)
+    return path
+
+
+def _require_etching_result(result: SimulationResult) -> EtchingResult:
+    etch_res = result.module_outputs.get("etching")
+    if not isinstance(etch_res, EtchingResult):
+        raise ValueError("SimulationResult does not contain an EtchingResult under 'etching'")
+    return etch_res
+
+
+def export_etching_radial_csv(filepath: str | Path, result: SimulationResult) -> Path:
+    """Write radially binned Etching Amount statistics to CSV."""
+    etch_res = _require_etching_result(result)
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    prof = etch_res.radial_etch_amount
+    prof_c = result.radial_chemical_freshness
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "radius_mm",
+                "etch_amount_mean",
+                "etch_amount_std",
+                "etch_amount_min",
+                "etch_amount_max",
+                "chemical_freshness_mean",
+                "cell_count",
+            ]
+        )
+        for idx, r_mm in enumerate(prof.r_centers_mm):
+            writer.writerow(
+                [
+                    f"{float(r_mm):.4f}",
+                    f"{float(prof.mean[idx]):.6g}",
+                    f"{float(prof.std[idx]):.6g}",
+                    f"{float(prof.min[idx]):.6g}",
+                    f"{float(prof.max[idx]):.6g}",
+                    f"{float(prof_c.mean[idx]):.6g}",
+                    int(prof.counts[idx]),
+                ]
+            )
+    return path
+
+
+def render_etching_summary_png(
+    filepath: str | Path,
+    result: SimulationResult,
+    *,
+    dpi: int = 150,
+) -> Path:
+    """Render a 4-panel Etching Amount summary PNG using OO Matplotlib."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    etch_res = _require_etching_result(result)
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    fig = Figure(figsize=(11.0, 9.0), dpi=dpi)
+    canvas = FigureCanvasAgg(fig)
+
+    r_mm = m_to_mm(result.grid.wafer_radius_m)
+    extent = (-r_mm, r_mm, -r_mm, r_mm)
+
+    ax1 = fig.add_subplot(2, 2, 1)
+    e_masked = np.where(result.grid.wafer_mask, etch_res.final_etch_amount, np.nan)
+    im = ax1.imshow(e_masked, origin="lower", extent=extent, cmap="plasma", aspect="equal")
+    fig.colorbar(im, ax=ax1, label="Etching Amount (a.u.)")
+    ax1.set_title(f"{result.recipe_name} — Etching Amount (Mean {etch_res.mean_etch_amount:.3g})")
+    ax1.set_xlabel("X (mm)")
+    ax1.set_ylabel("Y (mm)")
+
+    ax2 = fig.add_subplot(2, 2, 2)
+    prof = etch_res.radial_etch_amount
+    valid = ~np.isnan(prof.mean)
+    r_v = prof.r_centers_mm[valid]
+    m_v = prof.mean[valid]
+    s_v = prof.std[valid]
+    ax2.plot(r_v, m_v, color="#d97706", linewidth=2.0, label="Mean")
+    ax2.fill_between(r_v, np.maximum(0.0, m_v - s_v), m_v + s_v, alpha=0.2, color="#d97706")
+    ax2.set_title("Radial Etching Profile")
+    ax2.set_xlabel("Radius (mm)")
+    ax2.set_ylabel("Etching Amount (a.u.)")
+    ax2.grid(True, alpha=0.3)
+
+    ax3 = fig.add_subplot(2, 2, 3)
+    ax3.plot(etch_res.time_s, etch_res.mean_etch_history, color="#2563eb", linewidth=2.0)
+    ax3.set_title("Cumulative Mean Etching vs Time")
+    ax3.set_xlabel("Time (s)")
+    ax3.set_ylabel("Mean Etching Amount (a.u.)")
+    ax3.grid(True, alpha=0.3)
+
+    ax4 = fig.add_subplot(2, 2, 4)
+    prof_c = result.radial_chemical_freshness
+    valid_c = ~np.isnan(prof_c.mean)
+    ax4.plot(prof_c.r_centers_mm[valid_c], prof_c.mean[valid_c], color="#059669", linewidth=2.0)
+    ax4.set_title("Final Radial Chemical Freshness")
+    ax4.set_xlabel("Radius (mm)")
+    ax4.set_ylabel("Chemical Freshness (-)")
+    ax4.grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    canvas.print_png(str(path))
     return path

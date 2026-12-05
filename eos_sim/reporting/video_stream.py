@@ -11,9 +11,10 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import MachineConfig, Recipe
+from eos_sim.physics.etching import EtchingKeyframe, EtchingModule
 from eos_sim.physics.runner import CoupledPhysicsModule, FilmKeyframe, SimulationResult, run_simulation
 
-# 5-stop Viridis-like RGB keyframes mapped to BGR for OpenCV
+# 5-stop Viridis-like and Plasma-like RGB keyframes mapped to BGR for OpenCV
 _VIRIDIS_STOPS_RGB = np.array(
     [
         [68, 1, 84],
@@ -24,24 +25,35 @@ _VIRIDIS_STOPS_RGB = np.array(
     ],
     dtype=np.float64,
 )
+_PLASMA_STOPS_RGB = np.array(
+    [
+        [13, 8, 135],
+        [126, 3, 168],
+        [204, 71, 120],
+        [248, 149, 64],
+        [240, 249, 33],
+    ],
+    dtype=np.float64,
+)
 
 
-def _build_viridis_bgr_lut() -> NDArray[np.uint8]:
-    x_stops = np.linspace(0.0, 255.0, len(_VIRIDIS_STOPS_RGB))
+def _build_bgr_lut(stops_rgb: NDArray[np.float64]) -> NDArray[np.uint8]:
+    x_stops = np.linspace(0.0, 255.0, len(stops_rgb))
     x_out = np.arange(256, dtype=np.float64)
-    r = np.interp(x_out, x_stops, _VIRIDIS_STOPS_RGB[:, 0])
-    g = np.interp(x_out, x_stops, _VIRIDIS_STOPS_RGB[:, 1])
-    b = np.interp(x_out, x_stops, _VIRIDIS_STOPS_RGB[:, 2])
+    r = np.interp(x_out, x_stops, stops_rgb[:, 0])
+    g = np.interp(x_out, x_stops, stops_rgb[:, 1])
+    b = np.interp(x_out, x_stops, stops_rgb[:, 2])
     return np.stack([b, g, r], axis=1).astype(np.uint8)
 
 
-_VIRIDIS_BGR_LUT = _build_viridis_bgr_lut()
+_VIRIDIS_BGR_LUT = _build_bgr_lut(_VIRIDIS_STOPS_RGB)
+_PLASMA_BGR_LUT = _build_bgr_lut(_PLASMA_STOPS_RGB)
 _BG_COLOR_BGR = (24, 28, 36)
 _DRY_COLOR_BGR = (48, 52, 60)
 
 
-class StreamingFilmVideoWriter:
-    """Streams FilmKeyframe snapshots directly to MP4 without buffering frame history."""
+class _BaseWaferVideoWriter:
+    """Reusable constant-memory BGR canvas and MP4 VideoWriter for wafer frames."""
 
     def __init__(
         self,
@@ -50,7 +62,6 @@ class StreamingFilmVideoWriter:
         fps: float = 30.0,
         frame_size: tuple[int, int] = (720, 720),
         wafer_radius_mm: float = 150.0,
-        vmax_um: float = 100.0,
     ) -> None:
         if fps <= 0.0:
             raise ValueError(f"fps must be > 0, got {fps}")
@@ -62,7 +73,6 @@ class StreamingFilmVideoWriter:
         self.fps = float(fps)
         self.width, self.height = int(frame_size[0]), int(frame_size[1])
         self.wafer_radius_mm = float(wafer_radius_mm)
-        self.vmax_um = max(1.0e-3, float(vmax_um))
         self.frames_written = 0
 
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # type: ignore[attr-defined]
@@ -83,7 +93,7 @@ class StreamingFilmVideoWriter:
         self._wafer_mask_px: NDArray[np.bool_] | None = None
         self._wafer_mask_grid_n: int | None = None
 
-    def __enter__(self) -> StreamingFilmVideoWriter:
+    def __enter__(self) -> _BaseWaferVideoWriter:
         return self
 
     def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
@@ -116,40 +126,31 @@ class StreamingFilmVideoWriter:
         py = int(round(self._y0 + (self.wafer_radius_mm - y_mm) * scale))
         return px, py
 
-    def on_frame(self, keyframe: FilmKeyframe) -> None:
-        """Render one FilmKeyframe into the reusable BGR canvas and write it to disk."""
-        self._canvas[:, :] = _BG_COLOR_BGR
-        h_um = np.flipud(keyframe.film_thickness_um)
-        wet = np.flipud(keyframe.wet_mask.astype(np.uint8))
-
-        norm = np.clip(h_um / self.vmax_um, 0.0, 1.0)
+    def _render_scalar_tile(
+        self,
+        field_2d: NDArray[np.float32],
+        vmax: float,
+        lut: NDArray[np.uint8],
+    ) -> tuple[NDArray[np.uint8], NDArray[np.bool_]]:
+        flipped = np.flipud(field_2d)
+        norm = np.clip(flipped / max(1.0e-9, vmax), 0.0, 1.0)
         indices = (norm * 255.0).astype(np.uint8)
-        rgb_small = _VIRIDIS_BGR_LUT[indices]
-
+        rgb_small = lut[indices]
         tile = cv2.resize(
             rgb_small,
             (self._plot_size, self._plot_size),
             interpolation=cv2.INTER_NEAREST,
         )
-        wet_px = (
-            cv2.resize(
-                wet,
-                (self._plot_size, self._plot_size),
-                interpolation=cv2.INTER_NEAREST,
-            )
-            > 0
-        )
-        wafer_px = self._ensure_wafer_mask_px(keyframe.film_thickness_um.shape[0])
-
+        wafer_px = self._ensure_wafer_mask_px(field_2d.shape[0])
         tile[~wafer_px] = _BG_COLOR_BGR
-        tile[wafer_px & (~wet_px)] = _DRY_COLOR_BGR
+        return tile, wafer_px
 
-        # Highlight Dry-out Front boundary in red
-        dry_px = (wafer_px & (~wet_px)).astype(np.uint8)
-        dilated_dry = cv2.dilate(dry_px, np.ones((3, 3), dtype=np.uint8)) > 0
-        front_px = wet_px & dilated_dry
-        tile[front_px] = (40, 40, 235)
-
+    def _finalize_and_write(
+        self,
+        tile: NDArray[np.uint8],
+        nozzle_pos_wafer_mm: tuple[float, float] | None,
+        hud: str,
+    ) -> None:
         self._canvas[
             self._y0 : self._y0 + self._plot_size,
             self._x0 : self._x0 + self._plot_size,
@@ -165,15 +166,11 @@ class StreamingFilmVideoWriter:
             cv2.LINE_AA,
         )
 
-        if keyframe.nozzle_pos_wafer_mm is not None:
-            nx, ny = self._mm_to_px(*keyframe.nozzle_pos_wafer_mm)
+        if nozzle_pos_wafer_mm is not None:
+            nx, ny = self._mm_to_px(*nozzle_pos_wafer_mm)
             cv2.circle(self._canvas, (nx, ny), 6, (255, 255, 255), -1, cv2.LINE_AA)
             cv2.circle(self._canvas, (nx, ny), 6, (0, 140, 255), 2, cv2.LINE_AA)
 
-        hud = (
-            f"t={keyframe.time_s:5.2f}s | {keyframe.rpm:5.0f} RPM | "
-            f"Wet={keyframe.wet_coverage_pct:5.1f}% | Front={keyframe.dry_out_front_radius_mm:5.1f}mm"
-        )
         cv2.putText(
             self._canvas,
             hud,
@@ -187,6 +184,92 @@ class StreamingFilmVideoWriter:
 
         self._writer.write(self._canvas)
         self.frames_written += 1
+
+
+class StreamingFilmVideoWriter(_BaseWaferVideoWriter):
+    """Streams FilmKeyframe snapshots directly to MP4 without buffering frame history."""
+
+    def __init__(
+        self,
+        filepath: str | Path,
+        *,
+        fps: float = 30.0,
+        frame_size: tuple[int, int] = (720, 720),
+        wafer_radius_mm: float = 150.0,
+        vmax_um: float = 100.0,
+    ) -> None:
+        super().__init__(filepath, fps=fps, frame_size=frame_size, wafer_radius_mm=wafer_radius_mm)
+        self.vmax_um = max(1.0e-3, float(vmax_um))
+
+    def __enter__(self) -> StreamingFilmVideoWriter:
+        return self
+
+    def on_frame(self, keyframe: FilmKeyframe) -> None:
+        """Render one FilmKeyframe into the reusable BGR canvas and write it to disk."""
+        self._canvas[:, :] = _BG_COLOR_BGR
+        tile, wafer_px = self._render_scalar_tile(
+            keyframe.film_thickness_um, self.vmax_um, _VIRIDIS_BGR_LUT
+        )
+
+        wet = np.flipud(keyframe.wet_mask.astype(np.uint8))
+        wet_px = (
+            cv2.resize(
+                wet,
+                (self._plot_size, self._plot_size),
+                interpolation=cv2.INTER_NEAREST,
+            )
+            > 0
+        )
+        tile[wafer_px & (~wet_px)] = _DRY_COLOR_BGR
+
+        # Highlight Dry-out Front boundary in red
+        dry_px = (wafer_px & (~wet_px)).astype(np.uint8)
+        dilated_dry = cv2.dilate(dry_px, np.ones((3, 3), dtype=np.uint8)) > 0
+        front_px = wet_px & dilated_dry
+        tile[front_px] = (40, 40, 235)
+
+        hud = (
+            f"t={keyframe.time_s:5.2f}s | {keyframe.rpm:5.0f} RPM | "
+            f"Wet={keyframe.wet_coverage_pct:5.1f}% | Front={keyframe.dry_out_front_radius_mm:5.1f}mm"
+        )
+        self._finalize_and_write(tile, keyframe.nozzle_pos_wafer_mm, hud)
+
+
+class StreamingEtchingVideoWriter(_BaseWaferVideoWriter):
+    """Streams EtchingKeyframe snapshots directly to MP4 without buffering frame history."""
+
+    def __init__(
+        self,
+        filepath: str | Path,
+        *,
+        fps: float = 30.0,
+        frame_size: tuple[int, int] = (720, 720),
+        wafer_radius_mm: float = 150.0,
+        vmax_etch: float | None = None,
+    ) -> None:
+        super().__init__(filepath, fps=fps, frame_size=frame_size, wafer_radius_mm=wafer_radius_mm)
+        self._fixed_vmax = float(vmax_etch) if vmax_etch is not None else None
+        self._running_vmax = 1.0e-6
+
+    def __enter__(self) -> StreamingEtchingVideoWriter:
+        return self
+
+    def on_frame(self, keyframe: EtchingKeyframe) -> None:
+        """Render one EtchingKeyframe into the reusable BGR canvas and write it to disk."""
+        self._canvas[:, :] = _BG_COLOR_BGR
+        frame_max = float(np.max(keyframe.etch_amount)) if keyframe.etch_amount.size > 0 else 0.0
+        if self._fixed_vmax is not None:
+            vmax = max(1.0e-9, self._fixed_vmax)
+        else:
+            self._running_vmax = max(self._running_vmax, frame_max)
+            vmax = self._running_vmax
+
+        tile, _ = self._render_scalar_tile(keyframe.etch_amount, vmax, _PLASMA_BGR_LUT)
+        hud = (
+            f"t={keyframe.time_s:5.2f}s | {keyframe.rpm:5.0f} RPM | "
+            f"Mean={keyframe.mean_etch_amount:.3g} | Max={frame_max:.3g}"
+        )
+        self._finalize_and_write(tile, keyframe.nozzle_pos_wafer_mm, hud)
 
 
 def export_simulation_video(
@@ -227,6 +310,47 @@ def export_simulation_video(
     return result, out_path
 
 
+def export_etching_video(
+    filepath: str | Path,
+    recipe: Recipe,
+    machine_config: MachineConfig | None = None,
+    sim_config: SimConfig | None = None,
+    *,
+    frame_size: tuple[int, int] = (720, 720),
+    vmax_etch: float | None = None,
+    initial_film_thickness_um: float = 0.0,
+    initial_freshness: float = 0.0,
+) -> tuple[SimulationResult, Path]:
+    """Run simulation with EtchingModule while streaming Etching frames directly to MP4."""
+    machine = machine_config if machine_config is not None else MachineConfig.eos()
+    cfg = sim_config if sim_config is not None else SimConfig()
+    out_path = Path(filepath)
+
+    with StreamingEtchingVideoWriter(
+        out_path,
+        fps=cfg.output_fps,
+        frame_size=frame_size,
+        wafer_radius_mm=machine.wafer.radius_mm,
+        vmax_etch=vmax_etch,
+    ) as writer:
+        etch_mod = EtchingModule(
+            record_keyframes=False,
+            frame_callback=writer.on_frame,
+            frame_callback_fps=cfg.output_fps,
+        )
+        result = run_simulation(
+            recipe,
+            machine,
+            cfg,
+            modules=[etch_mod],
+            initial_film_thickness_um=initial_film_thickness_um,
+            initial_freshness=initial_freshness,
+            record_keyframes=False,
+        )
+
+    return result, out_path
+
+
 def write_keyframes_to_mp4(
     filepath: str | Path,
     keyframes: Iterable[FilmKeyframe],
@@ -246,5 +370,32 @@ def write_keyframes_to_mp4(
         vmax_um=vmax_um,
     ) as writer:
         for kf in keyframes:
+            writer.on_frame(kf)
+    return out_path
+
+
+def write_etching_keyframes_to_mp4(
+    filepath: str | Path,
+    keyframes: Iterable[EtchingKeyframe],
+    *,
+    wafer_radius_mm: float = 150.0,
+    fps: float = 10.0,
+    frame_size: tuple[int, int] = (720, 720),
+    vmax_etch: float | None = None,
+) -> Path:
+    """Write an existing sequence of EtchingKeyframes to an MP4 file."""
+    kf_list = list(keyframes)
+    resolved_vmax = vmax_etch
+    if resolved_vmax is None and kf_list:
+        resolved_vmax = max(1.0e-6, max(float(np.max(k.etch_amount)) for k in kf_list))
+    out_path = Path(filepath)
+    with StreamingEtchingVideoWriter(
+        out_path,
+        fps=fps,
+        frame_size=frame_size,
+        wafer_radius_mm=wafer_radius_mm,
+        vmax_etch=resolved_vmax,
+    ) as writer:
+        for kf in kf_list:
             writer.on_frame(kf)
     return out_path
