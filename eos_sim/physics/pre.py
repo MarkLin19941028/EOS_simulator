@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Callable
 
@@ -52,6 +52,9 @@ class PREResult:
     pre_pct_history: NDArray[np.float64]
     keyframes: tuple[PREKeyframe, ...]
     seed: int
+    initial_defect_r_mm: NDArray[np.float64] = field(
+        default_factory=lambda: np.empty(0, dtype=np.float64)
+    )
 
 
 @njit(inline="always")  # type: ignore[untyped-decorator]
@@ -220,6 +223,7 @@ class PREModule:
         self._instant_rate: NDArray[np.float64] | None = None
         self._px_m: NDArray[np.float64] | None = None
         self._py_m: NDArray[np.float64] | None = None
+        self._init_r_mm: NDArray[np.float64] | None = None
         self._dp_nm: NDArray[np.float64] | None = None
         self._adhesion_resistance: NDArray[np.float64] | None = None
         self._state: NDArray[np.int8] | None = None
@@ -280,6 +284,7 @@ class PREModule:
         radii_m = grid.wafer_radius_m * np.sqrt(rng.uniform(0.0, 1.0, size=count))
         self._px_m = (radii_m * np.cos(phis)).astype(np.float64)
         self._py_m = (radii_m * np.sin(phis)).astype(np.float64)
+        self._init_r_mm = (radii_m * m_to_mm(1.0)).astype(np.float64)
 
         dp_nm = rng.lognormal(mean=2.8, sigma=0.4, size=count).astype(np.float64)
         self._dp_nm = dp_nm
@@ -437,6 +442,7 @@ class PREModule:
 
         assert self._px_m is not None
         assert self._py_m is not None
+        assert self._init_r_mm is not None
         assert self._dp_nm is not None
         assert self._state is not None
 
@@ -480,4 +486,5 @@ class PREModule:
             pre_pct_history=np.asarray(self._pre_history, dtype=np.float64),
             keyframes=tuple(self._keyframes),
             seed=self._seed,
+            initial_defect_r_mm=self._init_r_mm.copy(),
         )

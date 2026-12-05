@@ -6,7 +6,9 @@ from typing import Callable, Literal, Sequence
 
 import numpy as np
 import plotly.graph_objects as go  # type: ignore[import-untyped]
+from plotly.subplots import make_subplots  # type: ignore[import-untyped]
 
+from eos_sim.calibration.models import CalibrationResult, SensitivityReport
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
@@ -705,5 +707,255 @@ def build_charging_evolution_figure(charging_result: ChargingResult) -> go.Figur
         height=380,
         margin={"l": 50, "r": 25, "t": 45, "b": 45},
         legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0.0},
+    )
+    return fig
+
+
+def build_calibration_history_figure(result: CalibrationResult) -> go.Figure:
+    """Build Optuna optimization history plot (trial NRMSE, running best, and baseline)."""
+    fig = go.Figure()
+    trials = [rec.trial_number + 1 for rec in result.trial_history]
+    losses = [rec.train_loss for rec in result.trial_history]
+    bests = [rec.best_so_far for rec in result.trial_history]
+
+    fig.add_trace(
+        go.Scatter(
+            x=trials,
+            y=losses,
+            mode="markers",
+            marker={"size": 8, "color": "#60a5fa", "opacity": 0.75},
+            name="Trial Train NRMSE",
+            hovertemplate="Trial %{x}<br>Train NRMSE: %{y:.4f}<extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=trials,
+            y=bests,
+            mode="lines+markers",
+            line={"color": "#2563eb", "width": 2.5},
+            marker={"size": 5},
+            name="Best-so-far NRMSE",
+            hovertemplate="Trial %{x}<br>Best NRMSE: %{y:.4f}<extra></extra>",
+        )
+    )
+    fig.add_hline(
+        y=result.baseline_train_nrmse,
+        line_dash="dash",
+        line_color="#dc2626",
+        annotation_text=f"Baseline ({result.baseline_train_nrmse:.4f})",
+        annotation_position="top right",
+    )
+    fig.update_layout(
+        title=f"Optuna Calibration History ({result.target}, norm={result.normalization})",
+        xaxis_title="Trial",
+        yaxis_title="Weighted Train NRMSE",
+        height=360,
+        margin={"l": 55, "r": 25, "t": 50, "b": 45},
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0.0},
+    )
+    return fig
+
+
+def build_sensitivity_bar_figure(report: SensitivityReport) -> go.Figure:
+    """Build a horizontal bar chart ranking OAT parameter sensitivity scores."""
+    items_asc = sorted(report.items, key=lambda item: item.sensitivity_score)
+    labels = [
+        f"#{item.rank} {item.label}" + (" [log]" if item.use_log_scale else "")
+        for item in items_asc
+    ]
+    scores = [item.sensitivity_score for item in items_asc]
+    deltas = [item.delta_loss for item in items_asc]
+    shifts = [item.profile_shift for item in items_asc]
+
+    fig = go.Figure(
+        go.Bar(
+            x=scores,
+            y=labels,
+            orientation="h",
+            marker={"color": "#0284c7"},
+            customdata=np.column_stack([deltas, shifts]) if items_asc else None,
+            hovertemplate=(
+                "%{y}<br>Score: %{x:.4f}<br>"
+                "Max |ΔNRMSE|: %{customdata[0]:.4f}<br>"
+                "Profile Shift: %{customdata[1]:.4f}<extra></extra>"
+            ),
+            name="OAT Sensitivity",
+        )
+    )
+    fig.update_layout(
+        title=(
+            f"OAT Parameter Sensitivity Ranking ({report.target}, "
+            f"norm={report.normalization}, edge_excl={report.edge_exclusion_mm:.1f} mm)"
+        ),
+        xaxis_title="Sensitivity Score (|ΔNRMSE| + 0.5 × Profile Shift)",
+        yaxis_title="Parameter",
+        height=max(300, 65 * len(items_asc) + 110),
+        margin={"l": 210, "r": 25, "t": 50, "b": 45},
+    )
+    return fig
+
+
+def build_calibration_fit_figure(
+    result: CalibrationResult, *, use_normalized: bool = True
+) -> go.Figure:
+    """Build 1D radial comparison of Experimental vs Calibrated & Baseline predictions."""
+    fig = go.Figure()
+    all_pairs = [
+        (ev, base_ev)
+        for ev, base_ev in zip(result.train_evaluations, result.baseline_train_evaluations)
+    ] + [
+        (ev, base_ev)
+        for ev, base_ev in zip(
+            result.validation_evaluations, result.baseline_validation_evaluations
+        )
+    ]
+
+    for idx, (ev, base_ev) in enumerate(all_pairs):
+        color = _PALETTE[idx % len(_PALETTE)]
+        tag = f"{ev.entry_name} [{ev.split}]"
+        exp_y = ev.exp_eval if use_normalized else ev.exp_raw
+        pred_y = ev.pred_eval if use_normalized else ev.pred_raw
+        base_y = base_ev.pred_eval if use_normalized else base_ev.pred_raw
+
+        fig.add_trace(
+            go.Scatter(
+                x=ev.r_mm,
+                y=exp_y,
+                mode="markers",
+                marker={"size": 7, "color": color, "symbol": "circle-open" if ev.split == "validation" else "circle"},
+                name=f"{tag} Exp",
+                hovertemplate=f"{tag} Exp<br>r: %{{x:.1f}} mm<br>y: %{{y:.4g}}<extra></extra>",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=ev.r_mm,
+                y=pred_y,
+                mode="lines",
+                line={"color": color, "width": 2.5},
+                name=f"{tag} Calibrated (NRMSE={ev.nrmse:.3f})",
+                hovertemplate=f"{tag} Calibrated<br>r: %{{x:.1f}} mm<br>y: %{{y:.4g}}<extra></extra>",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=base_ev.r_mm,
+                y=base_y,
+                mode="lines",
+                line={"color": color, "width": 1.5, "dash": "dot"},
+                name=f"{tag} Baseline",
+                hovertemplate=f"{tag} Baseline<br>r: %{{x:.1f}} mm<br>y: %{{y:.4g}}<extra></extra>",
+            )
+        )
+
+    y_label = (
+        f"Normalized Value ({result.normalization})"
+        if (use_normalized and result.normalization != "none")
+        else "Predicted / Experimental Value"
+    )
+    fig.update_layout(
+        title=f"Calibration Radial Fit ({result.target}, Edge Exclusion = {result.edge_exclusion_mm:.1f} mm)",
+        xaxis_title="Wafer Radius r (mm)",
+        yaxis_title=y_label,
+        height=430,
+        margin={"l": 55, "r": 25, "t": 50, "b": 45},
+    )
+    return fig
+
+
+def build_calibration_residual_figure(
+    result: CalibrationResult, *, wafer_radius_mm: float = 150.0
+) -> go.Figure:
+    """Build 2-panel residual diagnostic figure (Predicted vs Exp, and Radial Residuals)."""
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        subplot_titles=(
+            "Predicted vs Experimental (Calibrated)",
+            "Radial Residuals (Pred − Exp)",
+        ),
+        horizontal_spacing=0.12,
+    )
+
+    all_evals = list(result.train_evaluations) + list(result.validation_evaluations)
+    all_vals: list[float] = []
+    for idx, ev in enumerate(all_evals):
+        color = "#2563eb" if ev.split == "train" else "#ea580c"
+        symbol = "circle" if ev.split == "train" else "diamond"
+        label = f"{ev.entry_name} [{ev.split}]"
+        all_vals.extend(ev.exp_eval.tolist())
+        all_vals.extend(ev.pred_eval.tolist())
+
+        fig.add_trace(
+            go.Scatter(
+                x=ev.exp_eval,
+                y=ev.pred_eval,
+                mode="markers",
+                marker={"size": 7, "color": color, "symbol": symbol},
+                name=label,
+                legendgroup=label,
+                hovertemplate=f"{label}<br>Exp: %{{x:.4g}}<br>Pred: %{{y:.4g}}<extra></extra>",
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=ev.r_mm,
+                y=ev.residuals,
+                mode="lines+markers",
+                line={"color": color, "width": 1.8, "dash": "solid" if ev.split == "train" else "dash"},
+                marker={"size": 6, "color": color, "symbol": symbol},
+                name=label,
+                legendgroup=label,
+                showlegend=False,
+                hovertemplate=f"{label}<br>r: %{{x:.1f}} mm<br>Residual: %{{y:+.4g}}<extra></extra>",
+            ),
+            row=1,
+            col=2,
+        )
+
+    if all_vals:
+        lo = min(all_vals)
+        hi = max(all_vals)
+        if lo == hi:
+            lo -= 0.5
+            hi += 0.5
+        fig.add_trace(
+            go.Scatter(
+                x=[lo, hi],
+                y=[lo, hi],
+                mode="lines",
+                line={"color": "#6b7280", "width": 1.5, "dash": "dash"},
+                name="Ideal y = x",
+                hoverinfo="skip",
+            ),
+            row=1,
+            col=1,
+        )
+
+    fig.add_hline(y=0.0, line_dash="dash", line_color="#6b7280", line_width=1.2, row=1, col=2)
+    if result.edge_exclusion_mm > 0.0:
+        valid_r = max(0.0, wafer_radius_mm - result.edge_exclusion_mm)
+        fig.add_vrect(
+            x0=valid_r,
+            x1=wafer_radius_mm,
+            fillcolor="rgba(220, 38, 38, 0.12)",
+            line_width=0,
+            annotation_text="Edge Exclusion",
+            annotation_position="top left",
+            row=1,
+            col=2,
+        )
+
+    fig.update_xaxes(title_text="Experimental", row=1, col=1)
+    fig.update_yaxes(title_text="Predicted", row=1, col=1)
+    fig.update_xaxes(title_text="Wafer Radius r (mm)", range=[0.0, wafer_radius_mm], row=1, col=2)
+    fig.update_yaxes(title_text="Residual (Pred − Exp)", row=1, col=2)
+    fig.update_layout(
+        title=f"Calibration Residual Diagnostics (Train NRMSE={result.best_train_nrmse:.4f})",
+        height=420,
+        margin={"l": 55, "r": 25, "t": 65, "b": 45},
     )
     return fig

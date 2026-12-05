@@ -17,6 +17,9 @@ reporting = [
     "matplotlib>=3.8",
     "opencv-python-headless>=4.9",
 ]
+calibration = [
+    "optuna>=3.6",
+]
 ui = [
     "streamlit>=1.35",
     "plotly>=5.20",

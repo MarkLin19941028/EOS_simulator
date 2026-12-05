@@ -13,7 +13,22 @@ import numpy as np
 import pandas as pd  # type: ignore[import-untyped]
 import streamlit as st
 
-from eos_sim.core.config import SimConfig
+from eos_sim.calibration import (
+    CORE_PARAMETERS_BY_TARGET,
+    CalibrationDatasetEntry,
+    CalibrationJobManager,
+    CalibrationJobStatus,
+    CalibrationResult,
+    CalibrationTarget,
+    DatasetSplit,
+    NormalizationMode,
+    SensitivityReport,
+    TuningParameterSpec,
+    build_synthetic_dataset_entry,
+    parse_experimental_curve_csv,
+    should_use_log_scale,
+)
+from eos_sim.core.config import PARAMETER_REGISTRY, SimConfig
 from eos_sim.core.models import (
     FluidProperties,
     MachineConfig,
@@ -56,6 +71,9 @@ from eos_sim.reporting.export import (
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobStatus
 from eos_sim.ui.plots import (
+    build_calibration_fit_figure,
+    build_calibration_history_figure,
+    build_calibration_residual_figure,
     build_charging_evolution_figure,
     build_charging_heatmap_figure,
     build_diff_map_2d_figure,
@@ -66,6 +84,7 @@ from eos_sim.ui.plots import (
     build_pre_defect_map_figure,
     build_pre_evolution_figure,
     build_radial_profile_figure,
+    build_sensitivity_bar_figure,
     build_spin_dry_timeseries_figure,
 )
 
@@ -76,6 +95,12 @@ _REPO_POR_PATH = Path(__file__).resolve().parents[2] / "POR.txt"
 def get_job_manager() -> BackgroundJobManager:
     """Persistent process-pool manager surviving Streamlit reruns."""
     return BackgroundJobManager(max_workers=2)
+
+
+@st.cache_resource
+def get_calibration_manager() -> CalibrationJobManager:
+    """Persistent background calibration manager surviving Streamlit reruns."""
+    return CalibrationJobManager()
 
 
 def _sanitize_filename(name: str) -> str:
@@ -173,6 +198,16 @@ def _init_session_state() -> None:
         st.session_state.charging_exported_key = None
     if "charging_exported_files" not in st.session_state:
         st.session_state.charging_exported_files = {}
+    if "cal_dataset" not in st.session_state:
+        st.session_state.cal_dataset = []
+    if "cal_job_id" not in st.session_state:
+        st.session_state.cal_job_id = None
+    if "cal_result" not in st.session_state:
+        st.session_state.cal_result = None
+    if "cal_sensitivity_report" not in st.session_state:
+        st.session_state.cal_sensitivity_report = None
+    if "cal_error" not in st.session_state:
+        st.session_state.cal_error = None
 
 
 def _register_library_result(res: SimulationResult) -> str:
@@ -1867,6 +1902,454 @@ def _render_por_comparison_page() -> None:
         )
 
 
+def _render_autotuner_page() -> None:
+    st.header("AutoTuner v2 — DOE & Normalized Shape Calibration")
+    st.caption(
+        "Calibrate core physical parameters across multiple Train/Validation recipes using "
+        "scale-invariant Normalized Shape Calibration, automatic log-scale search spaces, "
+        "Edge Exclusion masking, and multi-worker Optuna."
+    )
+
+    cfg: SimConfig = st.session_state.sim_config
+    recipe: Recipe = st.session_state.recipe
+    machine: MachineConfig = st.session_state.machine_config
+    initial_film_um = float(st.session_state.initial_film_um)
+    cal_mgr = get_calibration_manager()
+
+    # 1. Calibration Settings Bar
+    c1, c2, c3, c4 = st.columns(4)
+    target_labels: dict[str, CalibrationTarget] = {
+        "Etching Amount": "etching",
+        "Particle Removal (PRE%)": "pre",
+        "Charging (KPFM Potential)": "charging",
+    }
+    with c1:
+        target_label = str(
+            st.selectbox("Target Physics Module", options=list(target_labels.keys()), index=0)
+        )
+        target = target_labels[target_label]
+    with c2:
+        norm_labels: dict[str, NormalizationMode] = {
+            "Normalized Shape (Mean)": "mean",
+            "Normalized Shape (Min-Max)": "minmax",
+            "Absolute Values (None)": "none",
+        }
+        norm_label = str(
+            st.selectbox("Curve Normalization", options=list(norm_labels.keys()), index=0)
+        )
+        normalization = norm_labels[norm_label]
+    with c3:
+        edge_excl_mm = float(
+            st.number_input(
+                "Edge Exclusion (mm)",
+                min_value=0.0,
+                max_value=50.0,
+                value=float(cfg.edge_exclusion_mm),
+                step=0.5,
+            )
+        )
+    with c4:
+        cal_grid_res = int(
+            st.number_input(
+                "Calibration Grid Resolution",
+                min_value=24,
+                max_value=300,
+                value=min(80, int(cfg.grid_resolution)),
+                step=10,
+            )
+        )
+
+    s1, s2, s3, s4 = st.columns(4)
+    with s1:
+        n_trials = int(
+            st.number_input("Optuna Trials", min_value=2, max_value=500, value=20, step=5)
+        )
+    with s2:
+        n_workers = int(
+            st.number_input("Parallel Workers (ProcessPool)", min_value=1, max_value=16, value=2, step=1)
+        )
+    with s3:
+        optuna_seed = int(
+            st.number_input("Optuna Sampler Seed", min_value=0, max_value=100000, value=42, step=1)
+        )
+    with s4:
+        if target == "pre":
+            fixed_pre_seed: int | None = int(
+                st.number_input(
+                    "Fixed PRE Seed (Noise-Free)",
+                    min_value=0,
+                    max_value=2_000_000_000,
+                    value=int(cfg.pre_seed),
+                    step=1,
+                )
+            )
+        else:
+            st.text_input("PRE Seed", value="N/A (Etching/Charging)", disabled=True)
+            fixed_pre_seed = None
+
+    st.divider()
+
+    # 2. Multi-Recipe DOE Dataset Builder
+    st.subheader("1. Multi-Recipe DOE Dataset (Train / Validation)")
+    with st.expander("Add Experimental Radial Curve Entry", expanded=True):
+        d1, d2, d3 = st.columns([1.4, 1.0, 1.0])
+        with d1:
+            entry_name = st.text_input(
+                "Entry Name",
+                value=f"{recipe.name}_{len(st.session_state.cal_dataset) + 1}",
+                key="cal_entry_name",
+            )
+            exp_csv_file = st.file_uploader(
+                "Experimental Radial CSV (radius_mm, value)",
+                type=["csv", "txt"],
+                key="cal_exp_csv",
+            )
+        with d2:
+            split_choice: DatasetSplit = str(  # type: ignore[assignment]
+                st.selectbox("Split", options=["train", "validation"], index=0, key="cal_split")
+            )
+            entry_weight = float(
+                st.number_input(
+                    "Weight", min_value=0.1, max_value=100.0, value=1.0, step=0.5, key="cal_weight"
+                )
+            )
+        with d3:
+            rec_file = st.file_uploader(
+                "Optional Recipe Override (.json/.txt/.csv)",
+                type=["json", "txt", "csv"],
+                key="cal_recipe_override",
+            )
+
+        b_add, b_demo = st.columns(2)
+        with b_add:
+            if st.button("Add Dataset Entry", type="primary"):
+                if exp_csv_file is None:
+                    st.error("Please upload an experimental radial CSV file (radius_mm, value).")
+                else:
+                    try:
+                        r_arr, v_arr = parse_experimental_curve_csv(
+                            exp_csv_file.getvalue().decode("utf-8-sig", errors="replace")
+                        )
+                        entry_recipe = recipe
+                        entry_machine = machine
+                        if rec_file is not None:
+                            bundle = _parse_uploaded_recipe_bytes(
+                                rec_file.name, rec_file.getvalue(), st.session_state.export_dir
+                            )
+                            entry_recipe = bundle.recipe
+                            entry_machine = bundle.machine_config
+                        st.session_state.cal_dataset.append(
+                            CalibrationDatasetEntry(
+                                name=entry_name.strip() or f"entry_{len(st.session_state.cal_dataset) + 1}",
+                                recipe=entry_recipe,
+                                exp_radius_mm=r_arr,
+                                exp_values=v_arr,
+                                split=split_choice,
+                                weight=entry_weight,
+                                machine_config=entry_machine,
+                            )
+                        )
+                        st.success(f"Added `{entry_name}` ({len(r_arr)} pts, split={split_choice}).")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Failed to parse entry: {exc}")
+        with b_demo:
+            if st.button("Add Synthetic Demo Entry (Active Recipe)"):
+                demo_entry = build_synthetic_dataset_entry(
+                    name=f"{recipe.name}_demo_{len(st.session_state.cal_dataset) + 1}",
+                    target=target,
+                    recipe=recipe,
+                    machine_config=machine,
+                    sim_config=cfg,
+                    split=split_choice,
+                    initial_film_thickness_um=initial_film_um,
+                )
+                st.session_state.cal_dataset.append(demo_entry)
+                st.rerun()
+
+    dataset: list[CalibrationDatasetEntry] = st.session_state.cal_dataset
+    if dataset:
+        ds_rows = [
+            {
+                "Name": e.name,
+                "Recipe": e.recipe.name,
+                "Split": e.split,
+                "Weight": e.weight,
+                "Points": int(e.exp_radius_mm.size),
+                "Radius Range (mm)": f"{float(e.exp_radius_mm.min()):.1f} – {float(e.exp_radius_mm.max()):.1f}",
+            }
+            for e in dataset
+        ]
+        st.dataframe(pd.DataFrame(ds_rows), use_container_width=True, hide_index=True)
+        rm1, rm2 = st.columns([2, 1])
+        with rm1:
+            rem_idx = int(
+                st.selectbox(
+                    "Select Entry to Remove",
+                    options=list(range(len(dataset))),
+                    format_func=lambda i: f"{dataset[i].name} [{dataset[i].split}]",
+                    key="cal_remove_idx",
+                )
+            )
+        with rm2:
+            b_rem, b_clr = st.columns(2)
+            with b_rem:
+                if st.button("Remove Entry"):
+                    dataset.pop(rem_idx)
+                    st.rerun()
+            with b_clr:
+                if st.button("Clear All"):
+                    st.session_state.cal_dataset = []
+                    st.rerun()
+    else:
+        st.info("No DOE dataset entries loaded yet. Add an experimental CSV or synthetic demo entry above.")
+
+    st.divider()
+
+    # 3. Core Physics Parameters & Bounds
+    st.subheader("2. Core Shape Parameters & Search Space")
+    candidate_names = list(CORE_PARAMETERS_BY_TARGET[target])
+    selected_specs: list[TuningParameterSpec] = []
+    for pname in candidate_names:
+        meta = PARAMETER_REGISTRY[pname]
+        default_enabled = not (
+            normalization != "none"
+            and pname in ("etching_global_scale", "kpfm_capacitance")
+        )
+        p1, p2, p3, p4 = st.columns([1.6, 1.0, 1.0, 0.9])
+        with p1:
+            enabled = st.checkbox(
+                f"{meta.label} ({pname})",
+                value=default_enabled,
+                key=f"cal_en_{target}_{pname}",
+                help=meta.description,
+            )
+        with p2:
+            p_low = float(
+                st.number_input(
+                    "Low",
+                    value=float(meta.bounds[0]),
+                    format="%.6g",
+                    key=f"cal_lo_{target}_{pname}",
+                )
+            )
+        with p3:
+            p_high = float(
+                st.number_input(
+                    "High",
+                    value=float(meta.bounds[1]),
+                    format="%.6g",
+                    key=f"cal_hi_{target}_{pname}",
+                )
+            )
+        auto_log = should_use_log_scale(p_low, p_high, meta_log_scale=meta.log_scale)
+        with p4:
+            st.caption(f"Scale: **{'log' if auto_log else 'linear'}** ({meta.unit})")
+        if enabled and p_low < p_high:
+            selected_specs.append(TuningParameterSpec(name=pname, low=p_low, high=p_high))
+
+    # 4. Run OAT Sensitivity or Full Calibration
+    has_train = any(e.split == "train" for e in dataset)
+    act1, act2 = st.columns(2)
+    active_job_id: str | None = st.session_state.cal_job_id
+    is_running = False
+    if active_job_id is not None:
+        snap_now = cal_mgr.get_snapshot(active_job_id)
+        is_running = snap_now.status in (CalibrationJobStatus.PENDING, CalibrationJobStatus.RUNNING)
+
+    with act1:
+        if st.button(
+            "Run OAT Sensitivity Screening",
+            disabled=(not has_train or not selected_specs or is_running),
+        ):
+            st.session_state.cal_error = None
+            st.session_state.cal_job_id = cal_mgr.submit_sensitivity(
+                dataset,
+                cfg,
+                target=target,
+                parameters=selected_specs,
+                normalization=normalization,
+                edge_exclusion_mm=edge_excl_mm,
+                default_machine=machine,
+                n_workers=n_workers,
+                calibration_grid_resolution=cal_grid_res,
+                initial_film_thickness_um=initial_film_um,
+                pre_seed=fixed_pre_seed,
+            )
+            st.rerun()
+
+    with act2:
+        if st.button(
+            "Run DOE Calibration (Optuna)",
+            type="primary",
+            disabled=(not has_train or not selected_specs or is_running),
+        ):
+            st.session_state.cal_error = None
+            st.session_state.cal_job_id = cal_mgr.submit_calibration(
+                dataset,
+                cfg,
+                target=target,
+                parameters=selected_specs,
+                normalization=normalization,
+                edge_exclusion_mm=edge_excl_mm,
+                default_machine=machine,
+                n_trials=n_trials,
+                n_workers=n_workers,
+                calibration_grid_resolution=cal_grid_res,
+                initial_film_thickness_um=initial_film_um,
+                seed=optuna_seed,
+                pre_seed=fixed_pre_seed,
+            )
+            st.rerun()
+
+    @st.fragment(run_every="1s")
+    def _poll_calibration_job() -> None:
+        jid: str | None = st.session_state.cal_job_id
+        if jid is None:
+            return
+        snap = cal_mgr.get_snapshot(jid)
+        if snap.status in (CalibrationJobStatus.PENDING, CalibrationJobStatus.RUNNING):
+            frac = (
+                snap.completed_trials / float(max(1, snap.total_trials))
+                if snap.job_kind == "calibration"
+                else 0.5
+            )
+            best_txt = f" | best NRMSE = {snap.best_loss:.4f}" if snap.best_loss is not None else ""
+            st.progress(
+                min(1.0, max(0.0, frac)),
+                text=(
+                    f"Running {snap.job_kind}: {snap.completed_trials}/{snap.total_trials}"
+                    f"{best_txt}"
+                ),
+            )
+        elif snap.status == CalibrationJobStatus.COMPLETED:
+            if snap.job_kind == "calibration":
+                st.session_state.cal_result = cal_mgr.get_calibration_result(jid)
+            else:
+                st.session_state.cal_sensitivity_report = cal_mgr.get_sensitivity_report(jid)
+            st.session_state.cal_job_id = None
+            st.rerun()
+        elif snap.status == CalibrationJobStatus.FAILED:
+            st.session_state.cal_error = snap.error
+            st.session_state.cal_job_id = None
+            st.rerun()
+
+    _poll_calibration_job()
+
+    if st.session_state.cal_error:
+        st.error(f"Calibration failed: {st.session_state.cal_error}")
+
+    # 5. OAT Sensitivity Results
+    sens_report: SensitivityReport | None = st.session_state.cal_sensitivity_report
+    if sens_report is not None:
+        st.divider()
+        st.subheader("OAT Parameter Sensitivity Screening")
+        st.plotly_chart(build_sensitivity_bar_figure(sens_report), use_container_width=True)
+        sens_rows = [
+            {
+                "Rank": item.rank,
+                "Parameter": item.name,
+                "Scale": "log" if item.use_log_scale else "linear",
+                "Low Probe": item.low_value,
+                "High Probe": item.high_value,
+                "Max |ΔNRMSE|": item.delta_loss,
+                "Profile Shift": item.profile_shift,
+                "Sensitivity Score": item.sensitivity_score,
+            }
+            for item in sens_report.items
+        ]
+        st.dataframe(pd.DataFrame(sens_rows), use_container_width=True, hide_index=True)
+
+    # 6. Calibration Results & One-Click Apply
+    cal_result: CalibrationResult | None = st.session_state.cal_result
+    if cal_result is not None:
+        st.divider()
+        st.subheader("3. Calibration Diagnostics & Best Parameters")
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Baseline Train NRMSE", f"{cal_result.baseline_train_nrmse:.4f}")
+        delta_train = cal_result.best_train_nrmse - cal_result.baseline_train_nrmse
+        k2.metric(
+            "Calibrated Train NRMSE",
+            f"{cal_result.best_train_nrmse:.4f}",
+            delta=f"{delta_train:+.4f}",
+            delta_color="inverse",
+        )
+        if cal_result.best_val_nrmse is not None and cal_result.baseline_val_nrmse is not None:
+            delta_val = cal_result.best_val_nrmse - cal_result.baseline_val_nrmse
+            k3.metric(
+                "Validation NRMSE",
+                f"{cal_result.best_val_nrmse:.4f}",
+                delta=f"{delta_val:+.4f}",
+                delta_color="inverse",
+            )
+        else:
+            k3.metric("Validation NRMSE", "N/A (No Val Split)")
+        mean_r2 = float(np.mean([ev.r2 for ev in cal_result.train_evaluations]))
+        k4.metric("Train Mean R²", f"{mean_r2:.4f}")
+
+        if st.button("Apply Best Parameters to Active Config", type="primary"):
+            st.session_state.sim_config = cal_result.apply_to_config(st.session_state.sim_config)
+            st.success("Applied calibrated best parameters to active SimConfig!")
+
+        param_rows = [
+            {
+                "Parameter": spec.name,
+                "Label": spec.label,
+                "Unit": spec.unit,
+                "Sampling": "log=True" if spec.use_log_scale else "linear",
+                "Baseline": cal_result.baseline_params[spec.name],
+                "Calibrated": cal_result.best_params[spec.name],
+                "Bounds": f"[{spec.low:.4g}, {spec.high:.4g}]",
+            }
+            for spec in cal_result.resolved_parameters
+        ]
+        st.dataframe(pd.DataFrame(param_rows), use_container_width=True, hide_index=True)
+
+        eval_rows = [
+            {
+                "Entry": ev.entry_name,
+                "Split": ev.split,
+                "Weight": ev.weight,
+                "Valid Points": int(ev.r_mm.size),
+                "Edge Excluded": ev.excluded_point_count,
+                "NRMSE": ev.nrmse,
+                "R²": ev.r2,
+            }
+            for ev in list(cal_result.train_evaluations) + list(cal_result.validation_evaluations)
+        ]
+        st.dataframe(pd.DataFrame(eval_rows), use_container_width=True, hide_index=True)
+
+        t_fit, t_res, t_hist = st.tabs(
+            ["Radial Fit (Exp vs Pred)", "Residual Diagnostics", "Optimization History"]
+        )
+        with t_fit:
+            use_norm = (
+                st.radio(
+                    "Display Scale",
+                    options=["Normalized Shape", "Raw Scale"],
+                    horizontal=True,
+                )
+                == "Normalized Shape"
+            )
+            st.plotly_chart(
+                build_calibration_fit_figure(cal_result, use_normalized=use_norm),
+                use_container_width=True,
+            )
+        with t_res:
+            st.plotly_chart(
+                build_calibration_residual_figure(
+                    cal_result, wafer_radius_mm=machine.wafer.radius_mm
+                ),
+                use_container_width=True,
+            )
+        with t_hist:
+            st.plotly_chart(
+                build_calibration_history_figure(cal_result),
+                use_container_width=True,
+            )
+
+
 def main() -> None:
     st.set_page_config(page_title="EOS Simulator v2", layout="wide")
     _init_session_state()
@@ -1881,6 +2364,7 @@ def main() -> None:
             "PRE & Defect Map Explorer",
             "Charging (KPFM) Explorer",
             "POR Comparison & 2D Diff",
+            "AutoTuner v2 (DOE Calibration)",
         ],
         index=0,
     )
@@ -1895,8 +2379,10 @@ def main() -> None:
         _render_pre_explorer_page()
     elif page == "Charging (KPFM) Explorer":
         _render_charging_explorer_page()
-    else:
+    elif page == "POR Comparison & 2D Diff":
         _render_por_comparison_page()
+    else:
+        _render_autotuner_page()
 
 
 if __name__ == "__main__":

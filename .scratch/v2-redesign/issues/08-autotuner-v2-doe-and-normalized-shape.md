@@ -4,8 +4,8 @@
 
 **Blocked by:** 05: Coupled Etching Amount Slice, 06: Coupled PRE and Reproducible Defect Map Slice, 07: Coupled Charging (KPFM) Slice
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 合成數據還原測試（Synthetic Recovery Test，建議先以 `/tdd` 撰寫）在單配方 Normalized Shape 模式與多配方 Train/Validation 模式下皆能穩定降低 Normalized RMSE 並驗證 Edge Exclusion 遮罩正確性
-- [ ] Bounds 跨度達兩個數量級以上的參數自動啟用 Log-scale 取樣，且 PRE 校準全程固定隨機種子消除目標函數雜訊
-- [ ] 支援參數敏感度分析、多進程（`ProcessPoolExecutor` / 多 Worker）並行搜尋，且能在 Streamlit 查看 Train/Validation 殘差診斷並一鍵套用參數
+- [x] 合成數據還原測試（Synthetic Recovery Test，建議先以 `/tdd` 撰寫）在單配方 Normalized Shape 模式與多配方 Train/Validation 模式下皆能穩定降低 Normalized RMSE 並驗證 Edge Exclusion 遮罩正確性
+- [x] Bounds 跨度達兩個數量級以上的參數自動啟用 Log-scale 取樣，且 PRE 校準全程固定隨機種子消除目標函數雜訊
+- [x] 支援參數敏感度分析、多進程（`ProcessPoolExecutor` / 多 Worker）並行搜尋，且能在 Streamlit 查看 Train/Validation 殘差診斷並一鍵套用參數

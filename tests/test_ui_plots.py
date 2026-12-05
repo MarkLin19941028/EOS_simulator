@@ -8,6 +8,12 @@ import py_compile
 import plotly.graph_objects as go
 import pytest
 
+from eos_sim.calibration import (
+    CalibrationDatasetEntry,
+    TuningParameterSpec,
+    run_calibration,
+    run_sensitivity_analysis,
+)
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import FluidProperties, MachineConfig, Process, Recipe, SpinParams, Step
 from eos_sim.physics.charging import ChargingModule, ChargingResult
@@ -16,6 +22,9 @@ from eos_sim.physics.pre import PREModule, PREResult
 from eos_sim.physics.runner import SimulationResult, run_simulation
 from eos_sim.reporting.comparison import compare_simulation_results
 from eos_sim.ui.plots import (
+    build_calibration_fit_figure,
+    build_calibration_history_figure,
+    build_calibration_residual_figure,
     build_charging_evolution_figure,
     build_charging_heatmap_figure,
     build_diff_map_2d_figure,
@@ -26,6 +35,7 @@ from eos_sim.ui.plots import (
     build_pre_defect_map_figure,
     build_pre_evolution_figure,
     build_radial_profile_figure,
+    build_sensitivity_bar_figure,
     build_spin_dry_timeseries_figure,
 )
 
@@ -415,3 +425,91 @@ class TestPlotlyFigures:
         assert "Surface Potential (KPFM) (V)" in metric_sb.options
         metric_sb.set_value("Surface Potential (KPFM) (V)").run()
         assert not at.exception
+
+    def test_autotuner_v2_figures_and_streamlit_page_apply_config(self) -> None:
+        import numpy as np
+        from streamlit.testing.v1 import AppTest
+
+        recipe = Recipe(
+            name="AT_UI_Etch",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1200.0,
+                    total_duration_s=0.4,
+                    spin_params=SpinParams(mode="Simple", rpm=500.0),
+                    steps=[Step(pos=-40.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        cfg = SimConfig(grid_resolution=30, etching_tau_s=0.5, edge_exclusion_mm=3.0)
+        sim_res = run_simulation(
+            recipe,
+            MachineConfig.eos(),
+            cfg,
+            modules=[EtchingModule(record_keyframes=False)],
+            dt_macro_s=0.1,
+            record_keyframes=False,
+        )
+        prof = sim_res.module_outputs["etching"].radial_etch_amount
+        valid = np.isfinite(prof.mean)
+        entry = CalibrationDatasetEntry(
+            name="AT_UI_Etch",
+            recipe=recipe,
+            exp_radius_mm=prof.r_centers_mm[valid],
+            exp_values=prof.mean[valid] * 2.0,
+            split="train",
+            machine_config=MachineConfig.eos(),
+        )
+        params = [TuningParameterSpec("etching_tau_s", low=0.05, high=2.0)]
+        oat = run_sensitivity_analysis(
+            [entry],
+            cfg,
+            target="etching",
+            parameters=params,
+            normalization="mean",
+            edge_exclusion_mm=3.0,
+            calibration_grid_resolution=30,
+            dt_macro_s=0.1,
+        )
+        cal_res = run_calibration(
+            [entry],
+            cfg,
+            target="etching",
+            parameters=params,
+            normalization="mean",
+            edge_exclusion_mm=3.0,
+            n_trials=3,
+            n_workers=1,
+            calibration_grid_resolution=30,
+            dt_macro_s=0.1,
+        )
+
+        sens_fig = build_sensitivity_bar_figure(oat)
+        fit_fig = build_calibration_fit_figure(cal_res, use_normalized=True)
+        res_fig = build_calibration_residual_figure(cal_res)
+        hist_fig = build_calibration_history_figure(cal_res)
+        for fig in (sens_fig, fit_fig, res_fig, hist_fig):
+            assert isinstance(fig, go.Figure)
+            assert len(fig.data) >= 1
+
+        at = AppTest.from_file(str(UI_APP_PATH), default_timeout=30.0)
+        at.run()
+        assert not at.exception
+
+        at.session_state["cal_dataset"] = [entry]
+        at.session_state["cal_sensitivity_report"] = oat
+        at.session_state["cal_result"] = cal_res
+        at.sidebar.radio[0].set_value("AutoTuner v2 (DOE Calibration)").run()
+        assert not at.exception
+        assert len(at.header) >= 1 and "AutoTuner v2" in at.header[0].value
+
+        apply_btn = next(
+            b for b in at.button if b.label == "Apply Best Parameters to Active Config"
+        )
+        apply_btn.click().run()
+        assert not at.exception
+        updated_cfg: SimConfig = at.session_state["sim_config"]
+        assert updated_cfg.etching_tau_s == pytest.approx(cal_res.best_params["etching_tau_s"])
