@@ -1485,6 +1485,27 @@ def _render_por_comparison_page() -> None:
     summary_df = pd.DataFrame(report.summary_rows())
     st.dataframe(summary_df, use_container_width=True, hide_index=True)
 
+    if all("pre" in res.module_outputs for res in results_for_report):
+        por_pre: PREResult = por_result.module_outputs["pre"]
+        pre_rows: list[dict[str, object]] = []
+        for res in results_for_report:
+            p_out: PREResult = res.module_outputs["pre"]
+            pre_rows.append(
+                {
+                    "recipe_name": res.recipe_name,
+                    "is_por": res.recipe_name == por_name,
+                    "overall_pre_pct": round(p_out.overall_pre_pct, 2),
+                    "pre_delta_vs_por_pp": round(
+                        p_out.overall_pre_pct - por_pre.overall_pre_pct, 2
+                    ),
+                    "remaining_defects": p_out.remaining_defect_count,
+                    "removed_defects": p_out.removed_defect_count,
+                    "seed": p_out.seed,
+                }
+            )
+        st.subheader("PRE% & Defect Removal vs POR")
+        st.dataframe(pd.DataFrame(pre_rows), use_container_width=True, hide_index=True)
+
     st.subheader("Multi-Recipe 1D Radial Comparison")
     rad_modes: dict[str, Literal["absolute", "normalized_to_por", "delta_pct", "diff"]] = {
         "Absolute Values": "absolute",

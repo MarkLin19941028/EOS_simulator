@@ -550,7 +550,7 @@ def build_pre_defect_map_figure(
     vmax_dose: float | None = None,
     nozzle_pos_wafer_mm: tuple[float, float] | None = None,
     edge_exclusion_mm: float = 0.0,
-    max_scatter_points: int = 4000,
+    max_scatter_points: int | None = None,
 ) -> go.Figure:
     """Build an interactive 2D Cleaning Dose heatmap overlaid with remaining defect states."""
     z_masked = np.where(grid.wafer_mask, np.asarray(dose_2d, dtype=np.float64), np.nan)
@@ -579,7 +579,7 @@ def build_pre_defect_map_figure(
         idx = np.nonzero(states == st_val)[0]
         if idx.size == 0:
             continue
-        if idx.size > max_scatter_points:
+        if max_scatter_points is not None and idx.size > max_scatter_points:
             step = max(1, idx.size // max_scatter_points)
             idx = idx[::step]
         fig.add_trace(

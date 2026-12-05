@@ -304,17 +304,14 @@ class StreamingPREVideoWriter(_BaseWaferVideoWriter):
 
         tile, _ = self._render_scalar_tile(keyframe.cleaning_dose, vmax, _VIRIDIS_BGR_LUT)
 
-        scale = self._plot_size / (2.0 * self.wafer_radius_mm)
         states = keyframe.defect_state
         xs = keyframe.defect_x_mm
         ys = keyframe.defect_y_mm
         rem_idx = np.nonzero(states < 2)[0]
-        if rem_idx.size > 4000:
-            step = max(1, rem_idx.size // 4000)
-            rem_idx = rem_idx[::step]
         for idx in rem_idx:
-            px = int(round((float(xs[idx]) + self.wafer_radius_mm) * scale))
-            py = int(round((self.wafer_radius_mm - float(ys[idx])) * scale))
+            cx_px, cy_px = self._mm_to_px(float(xs[idx]), float(ys[idx]))
+            px = cx_px - self._x0
+            py = cy_px - self._y0
             if 0 <= px < self._plot_size and 0 <= py < self._plot_size:
                 color = (40, 40, 235) if int(states[idx]) == 0 else (255, 212, 0)
                 cv2.circle(tile, (px, py), 2, color, -1, cv2.LINE_AA)

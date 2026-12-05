@@ -162,13 +162,13 @@ class TestPREPhysicsAndReproducibility:
         )
 
         p_coarse: PREResult = run_simulation(
-            recipe, MachineConfig.eos(), cfg, modules=[PREModule()], dt_macro_s=0.05
+            recipe, MachineConfig.eos(), cfg, modules=[PREModule()], dt_macro_s=0.1
         ).module_outputs["pre"]
         p_mid: PREResult = run_simulation(
-            recipe, MachineConfig.eos(), cfg, modules=[PREModule()], dt_macro_s=0.025
+            recipe, MachineConfig.eos(), cfg, modules=[PREModule()], dt_macro_s=0.005
         ).module_outputs["pre"]
         p_fine: PREResult = run_simulation(
-            recipe, MachineConfig.eos(), cfg, modules=[PREModule()], dt_macro_s=0.0125
+            recipe, MachineConfig.eos(), cfg, modules=[PREModule()], dt_macro_s=0.002
         ).module_outputs["pre"]
 
         assert len(p_fine.keyframes) >= 2
@@ -178,8 +178,11 @@ class TestPREPhysicsAndReproducibility:
         mean_mid = float(np.mean(p_mid.final_cleaning_dose))
         mean_fine = float(np.mean(p_fine.final_cleaning_dose))
         assert mean_fine > 0.0
-        assert abs(mean_coarse - mean_fine) / mean_fine < 0.05
-        assert abs(mean_mid - mean_fine) / mean_fine < 0.03
+        rel_coarse = abs(mean_coarse - mean_fine) / mean_fine
+        rel_mid = abs(mean_mid - mean_fine) / mean_fine
+        assert rel_coarse < 0.08
+        assert rel_mid < 0.03
+        assert rel_mid < rel_coarse
 
         valid = ~np.isnan(p_fine.radial_cleaning_dose.mean)
         rad_fine_norm = float(np.linalg.norm(p_fine.radial_cleaning_dose.mean[valid]))

@@ -54,6 +54,18 @@ class PREResult:
     seed: int
 
 
+@njit(inline="always")  # type: ignore[untyped-decorator]
+def _coord_to_grid_idx(
+    coord_m: float, wafer_radius_m: float, inv_dx: float, n_grid: int
+) -> int:
+    idx = int(math.floor((coord_m + wafer_radius_m) * inv_dx))
+    if idx < 0:
+        return 0
+    if idx >= n_grid:
+        return n_grid - 1
+    return idx
+
+
 @njit(parallel=True, cache=True)  # type: ignore[untyped-decorator]
 def _accumulate_cleaning_dose_kernel(
     dose: NDArray[np.float64],
@@ -62,11 +74,13 @@ def _accumulate_cleaning_dose_kernel(
     tau_w_pa: NDArray[np.float64],
     x_m: NDArray[np.float64],
     y_m: NDArray[np.float64],
+    r_m: NDArray[np.float64],
     wafer_mask: NDArray[np.bool_],
     dt_s: float,
     pre_alpha: float,
     pre_beta: float,
     q_ratio: float,
+    gamma_base_per_m: float,
     sigma_m: float,
     has_nozzle: bool,
     nozzle_x_m: float,
@@ -77,6 +91,7 @@ def _accumulate_cleaning_dose_kernel(
     use_imp = has_nozzle and (pre_beta > 0.0) and (q_ratio > 0.0) and (sigma_m > 0.0)
     inv_two_sig2 = (1.0 / (2.0 * sigma_m * sigma_m)) if use_imp else 0.0
     cutoff_r2 = (4.5 * sigma_m) ** 2 if use_imp else 0.0
+    use_gamma = gamma_base_per_m > 0.0
 
     for i in prange(n):
         for j in range(n):
@@ -93,7 +108,8 @@ def _accumulate_cleaning_dose_kernel(
                 if r2 <= cutoff_r2:
                     r_imp = pre_beta * q_ratio * math.exp(-r2 * inv_two_sig2)
 
-            r_total = r_shear + r_imp
+            atten = math.exp(-gamma_base_per_m * r_m[i, j]) if use_gamma else 1.0
+            r_total = (r_shear + r_imp) * atten
             if r_total < 0.0:
                 r_total = 0.0
             instant_rate[i, j] = r_total
@@ -104,7 +120,7 @@ def _accumulate_cleaning_dose_kernel(
 def _update_defects_kernel(
     px_m: NDArray[np.float64],
     py_m: NDArray[np.float64],
-    d_crit: NDArray[np.float64],
+    adhesion_resistance: NDArray[np.float64],
     state: NDArray[np.int8],
     u_rand: NDArray[np.float64],
     instant_rate: NDArray[np.float64],
@@ -118,7 +134,7 @@ def _update_defects_kernel(
     defect_cali: float,
     trans_sensitivity: float,
     redep_coeff: float,
-    f_st: float,
+    surface_tension_factor: float,
 ) -> int:
     """Advance particle detachment, continuum-velocity transport, and re-deposition."""
     n_particles = state.shape[0]
@@ -135,24 +151,13 @@ def _update_defects_kernel(
 
         x = px_m[p]
         y = py_m[p]
-
-        col_j = int(math.floor((x + wafer_radius_m) * inv_dx))
-        if col_j < 0:
-            col_j = 0
-        elif col_j >= n_grid:
-            col_j = n_grid - 1
-
-        row_i = int(math.floor((y + wafer_radius_m) * inv_dx))
-        if row_i < 0:
-            row_i = 0
-        elif row_i >= n_grid:
-            row_i = n_grid - 1
-
+        col_j = _coord_to_grid_idx(x, wafer_radius_m, inv_dx, n_grid)
+        row_i = _coord_to_grid_idx(y, wafer_radius_m, inv_dx, n_grid)
         local_rate = instant_rate[row_i, col_j]
 
         if st == 0:
             if local_rate > 0.0:
-                k_desorp = defect_cali * local_rate / d_crit[p]
+                k_desorp = defect_cali * local_rate / adhesion_resistance[p]
                 p_desorp = 1.0 - math.exp(-k_desorp * dt_s)
                 if u_rand[p] < p_desorp:
                     state[p] = 1
@@ -168,24 +173,14 @@ def _update_defects_kernel(
 
             px_m[p] = x_new
             py_m[p] = y_new
-
-            col_new = int(math.floor((x_new + wafer_radius_m) * inv_dx))
-            if col_new < 0:
-                col_new = 0
-            elif col_new >= n_grid:
-                col_new = n_grid - 1
-
-            row_new = int(math.floor((y_new + wafer_radius_m) * inv_dx))
-            if row_new < 0:
-                row_new = 0
-            elif row_new >= n_grid:
-                row_new = n_grid - 1
+            col_new = _coord_to_grid_idx(x_new, wafer_radius_m, inv_dx, n_grid)
+            row_new = _coord_to_grid_idx(y_new, wafer_radius_m, inv_dx, n_grid)
 
             if h_m[row_new, col_new] < h_crit_m:
                 state[p] = 0
             elif redep_coeff > 0.0:
                 rate_new = instant_rate[row_new, col_new]
-                k_redep = redep_coeff * f_st * math.exp(-rate_new)
+                k_redep = redep_coeff * surface_tension_factor * math.exp(-rate_new)
                 p_redep = 1.0 - math.exp(-k_redep * dt_s)
                 if u_rand[p] < p_redep:
                     state[p] = 0
@@ -226,7 +221,7 @@ class PREModule:
         self._px_m: NDArray[np.float64] | None = None
         self._py_m: NDArray[np.float64] | None = None
         self._dp_nm: NDArray[np.float64] | None = None
-        self._d_crit: NDArray[np.float64] | None = None
+        self._adhesion_resistance: NDArray[np.float64] | None = None
         self._state: NDArray[np.int8] | None = None
         self._rng: np.random.Generator | None = None
         self._seed: int = 0
@@ -288,7 +283,9 @@ class PREModule:
 
         dp_nm = rng.lognormal(mean=2.8, sigma=0.4, size=count).astype(np.float64)
         self._dp_nm = dp_nm
-        self._d_crit = np.clip(50.0 / np.maximum(dp_nm, 1.0), 0.2, 20.0).astype(np.float64)
+        self._adhesion_resistance = np.clip(50.0 / np.maximum(dp_nm, 1.0), 0.2, 20.0).astype(
+            np.float64
+        )
         self._state = np.zeros(count, dtype=np.int8)
 
     def _ensure_initialized(
@@ -336,7 +333,7 @@ class PREModule:
         assert self._instant_rate is not None
         assert self._px_m is not None
         assert self._py_m is not None
-        assert self._d_crit is not None
+        assert self._adhesion_resistance is not None
         assert self._state is not None
         assert self._rng is not None
 
@@ -357,11 +354,13 @@ class PREModule:
             film_state.tau_w_pa,
             grid.x_m,
             grid.y_m,
+            grid.r_m,
             grid.wafer_mask,
             float(dt_s),
             sim_config_si.pre_alpha,
             sim_config_si.pre_beta,
             q_ratio,
+            sim_config_si.pre_gamma_base_per_m,
             max(1.0e-6, sim_config_si.pre_grid_size_m),
             has_nozzle,
             nx,
@@ -373,14 +372,14 @@ class PREModule:
             if kin_state.fluid is not None
             else _REF_SURFACE_TENSION_MN_M
         )
-        f_st = math.sqrt(_REF_SURFACE_TENSION_MN_M / max(st_mn_m, 1.0))
+        surface_tension_factor = math.sqrt(_REF_SURFACE_TENSION_MN_M / max(st_mn_m, 1.0))
 
         u_rand = self._rng.random((self._state.shape[0],))
         removed = int(
             _update_defects_kernel(
                 self._px_m,
                 self._py_m,
-                self._d_crit,
+                self._adhesion_resistance,
                 self._state,
                 u_rand,
                 self._instant_rate,
@@ -394,7 +393,7 @@ class PREModule:
                 sim_config_si.pre_defect_cali,
                 sim_config_si.pre_trans_sensitivity,
                 sim_config_si.pre_redep_coeff,
-                f_st,
+                surface_tension_factor,
             )
         )
         self._removed_count = removed
