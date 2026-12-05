@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import io
+import json
 from pathlib import Path
 import tempfile
 from typing import Literal
@@ -12,6 +13,7 @@ import zipfile
 import numpy as np
 import pandas as pd  # type: ignore[import-untyped]
 import streamlit as st
+import streamlit.components.v1 as components
 
 from eos_sim.calibration import (
     CORE_PARAMETERS_BY_TARGET,
@@ -68,15 +70,21 @@ from eos_sim.reporting.export import (
     export_comparison_summary_csv,
     export_defect_map_csv,
     export_etching_radial_csv,
+    export_moving_pattern_csv,
     export_pre_radial_csv,
     export_radial_profile_csv,
     export_time_series_csv,
     render_charging_summary_png,
     render_etching_summary_png,
     render_film_summary_png,
+    render_moving_pattern_png,
     render_pre_summary_png,
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobStatus
+from eos_sim.ui.live_preview import (
+    build_live_preview_payload,
+    render_live_preview_html,
+)
 from eos_sim.ui.plots import (
     build_calibration_fit_figure,
     build_calibration_history_figure,
@@ -93,6 +101,7 @@ from eos_sim.ui.plots import (
     build_radial_profile_figure,
     build_sensitivity_bar_figure,
     build_spin_dry_timeseries_figure,
+    build_sweep_steps_figure,
 )
 
 _REPO_POR_PATH = Path(__file__).resolve().parents[2] / "POR.txt"
@@ -147,9 +156,12 @@ def _set_active_bundle(recipe: Recipe, machine: MachineConfig, cfg: SimConfig) -
     st.session_state.recipe = recipe
     st.session_state.machine_config = machine
     st.session_state.sim_config = cfg
+    st.session_state.recipe_editor_rev = int(st.session_state.get("recipe_editor_rev", 0)) + 1
 
 
 def _init_session_state() -> None:
+    if "recipe_editor_rev" not in st.session_state:
+        st.session_state.recipe_editor_rev = 0
     if "recipe" not in st.session_state:
         _set_active_bundle(*_default_bundle())
     if "initial_film_um" not in st.session_state:
@@ -230,6 +242,10 @@ def _init_session_state() -> None:
         st.session_state.batch_report = None
     if "batch_error" not in st.session_state:
         st.session_state.batch_error = None
+    if "mp_preview_key" not in st.session_state:
+        st.session_state.mp_preview_key = None
+    if "mp_preview_files" not in st.session_state:
+        st.session_state.mp_preview_files = {}
 
 
 def _register_library_result(res: SimulationResult) -> str:
@@ -274,6 +290,295 @@ def _sync_fluid_widget_keys(idx: int, fluid: FluidProperties) -> None:
     st.session_state[f"fdens_{idx}"] = float(fluid.density_kg_m3)
     st.session_state[f"fcond_{idx}"] = float(fluid.conductivity_s_m)
     st.session_state[f"feps_{idx}"] = float(fluid.relative_permittivity)
+
+
+def _render_live_preview_section(
+    recipe: Recipe,
+    machine: MachineConfig,
+    cfg: SimConfig,
+) -> None:
+    """Render 60 FPS HTML5 live recipe simulation & Moving Pattern preview with exports."""
+    st.divider()
+    st.subheader("Live Recipe Simulation & Moving Pattern")
+
+    try:
+        payload = build_live_preview_payload(recipe, machine, cfg)
+    except Exception as exc:
+        st.warning(f"Unable to build live preview: {exc}")
+        return
+
+    components.html(render_live_preview_html(payload), height=495, scrolling=False)
+
+    preview_key = json.dumps(
+        {"recipe": recipe.to_dict(), "machine": machine.to_dict(), "cfg": cfg.to_dict()},
+        sort_keys=True,
+    )
+    cached_files: dict[str, Path] = (
+        st.session_state.mp_preview_files
+        if st.session_state.mp_preview_key == preview_key
+        else {}
+    )
+    png_path = cached_files.get("png")
+    csv_path = cached_files.get("csv")
+    has_cached = (
+        png_path is not None
+        and csv_path is not None
+        and png_path.exists()
+        and csv_path.exists()
+    )
+
+    b_ref, b_gen, b_png, b_csv = st.columns([1.0, 1.4, 1.3, 1.3])
+    with b_ref:
+        if st.button("Refresh Preview"):
+            st.rerun()
+    with b_gen:
+        if st.button("Generate Moving Pattern PNG & CSV"):
+            out_dir: Path = st.session_state.export_dir
+            safe_name = _sanitize_filename(recipe.name)
+            gen_csv = export_moving_pattern_csv(
+                out_dir / f"{safe_name}_moving_pattern.csv", recipe, machine, cfg
+            )
+            gen_png = render_moving_pattern_png(
+                out_dir / f"{safe_name}_moving_pattern.png", recipe, machine, cfg
+            )
+            st.session_state.mp_preview_key = preview_key
+            st.session_state.mp_preview_files = {"png": gen_png, "csv": gen_csv}
+            st.rerun()
+    if has_cached and png_path is not None and csv_path is not None:
+        with b_png:
+            st.download_button(
+                "Download Moving Pattern PNG",
+                data=png_path.read_bytes(),
+                file_name=png_path.name,
+                mime="image/png",
+            )
+        with b_csv:
+            st.download_button(
+                "Download Moving Pattern CSV",
+                data=csv_path.read_bytes(),
+                file_name=csv_path.name,
+                mime="text/csv",
+            )
+
+
+@st.fragment
+def _render_sweep_steps_fragment(idx: int, rev: int) -> None:
+    """Isolated fragment for Nozzle Sweep Steps so table edits keep focus and never snap back."""
+    recipe: Recipe = st.session_state.recipe
+    if idx >= len(recipe.processes):
+        return
+    proc = recipe.processes[idx]
+    base_key = f"steps_base_{rev}_{idx}"
+    if base_key not in st.session_state:
+        st.session_state[base_key] = pd.DataFrame(
+            [{"pos": float(s.pos), "speed": float(s.speed)} for s in proc.steps]
+            or [{"pos": 0.0, "speed": 0.0}]
+        )
+
+    st.markdown("**Nozzle Sweep Steps (Arc % in [-100, 100], Speed % in [0, 100])**")
+    chart_slot = st.empty()
+    edited_df = st.data_editor(
+        st.session_state[base_key],
+        num_rows="dynamic",
+        key=f"steps_ed_{rev}_{idx}",
+        use_container_width=True,
+        column_config={
+            "pos": st.column_config.NumberColumn("pos", min_value=-100.0, max_value=100.0, step=1.0),
+            "speed": st.column_config.NumberColumn("speed", min_value=0.0, max_value=100.0, step=1.0),
+        },
+    )
+    new_steps: list[Step] = []
+    for _, row in edited_df.iterrows():
+        if pd.isna(row["pos"]) or pd.isna(row["speed"]):
+            continue
+        pos_c = max(-100.0, min(100.0, float(row["pos"])))
+        spd_c = max(0.0, min(100.0, float(row["speed"])))
+        new_steps.append(Step(pos=pos_c, speed=spd_c))
+    proc.steps = new_steps
+    chart_slot.plotly_chart(
+        build_sweep_steps_figure(proc.steps, process_index=idx),
+        use_container_width=True,
+    )
+
+
+def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
+    """Render process kinematics, spin, and fluid property controls."""
+    if compact:
+        p_c1, p_c2 = st.columns(2)
+        p_c3, p_c4 = st.columns(2)
+    else:
+        p_c1, p_c2, p_c3, p_c4 = st.columns(4)
+
+    with p_c1:
+        proc.arm_id = st.selectbox(
+            "Dispense Arm",
+            options=[0, 1, 2, 3],
+            index=[0, 1, 2, 3].index(proc.arm_id),
+            format_func=lambda a: "None (Dry Spin)" if a == 0 else f"Arm {a}",
+            key=f"arm_{idx}",
+        )
+    with p_c2:
+        proc.flow_rate_ml_min = float(
+            st.number_input(
+                "Flow Rate (mL/min)",
+                min_value=0.0,
+                max_value=5000.0,
+                value=float(proc.flow_rate_ml_min if proc.arm_id != 0 else 0.0),
+                disabled=(proc.arm_id == 0),
+                key=f"flow_{idx}",
+            )
+        )
+    with p_c3:
+        proc.total_duration_s = float(
+            st.number_input(
+                "Duration (s)",
+                min_value=0.1,
+                max_value=300.0,
+                value=float(proc.total_duration_s),
+                key=f"dur_{idx}",
+            )
+        )
+    with p_c4:
+        proc.start_from_center = st.checkbox(
+            "Start from Center",
+            value=proc.start_from_center,
+            disabled=(proc.arm_id == 0),
+            key=f"sfc_{idx}",
+        )
+
+    s_c1, s_c2, s_c3 = st.columns(3)
+    with s_c1:
+        spin_mode = st.selectbox(
+            "Spin Mode",
+            options=["Simple", "Speed Ramp"],
+            index=0 if proc.spin_params.mode == "Simple" else 1,
+            key=f"spin_mode_{idx}",
+        )
+    if spin_mode == "Simple":
+        with s_c2:
+            rpm_val = float(
+                st.number_input(
+                    "RPM",
+                    min_value=0.0,
+                    max_value=4000.0,
+                    value=float(proc.spin_params.rpm),
+                    key=f"rpm_{idx}",
+                )
+            )
+        proc.spin_params = SpinParams(mode="Simple", rpm=rpm_val)
+    else:
+        with s_c2:
+            sr_val = float(
+                st.number_input(
+                    "Start RPM",
+                    min_value=0.0,
+                    max_value=4000.0,
+                    value=float(proc.spin_params.start_rpm),
+                    key=f"srpm_{idx}",
+                )
+            )
+        with s_c3:
+            er_val = float(
+                st.number_input(
+                    "End RPM",
+                    min_value=0.0,
+                    max_value=4000.0,
+                    value=float(proc.spin_params.end_rpm),
+                    key=f"erpm_{idx}",
+                )
+            )
+        proc.spin_params = SpinParams(mode="Speed Ramp", start_rpm=sr_val, end_rpm=er_val)
+
+    st.markdown("**Process FluidProperties**")
+    if compact:
+        p_sel, p_btn = st.columns([1.4, 1.0])
+    else:
+        p_sel, p_btn, _ = st.columns([1.2, 1.0, 2.8])
+    with p_sel:
+        preset_choice = st.selectbox(
+            "Fluid Preset",
+            options=["DIW", "IPA", "DHF"],
+            key=f"fpreset_{idx}",
+        )
+    with p_btn:
+        st.write("")
+        if st.button("Apply Fluid Preset", key=f"fapply_{idx}"):
+            if preset_choice == "DIW":
+                proc.fluid = FluidProperties.diw()
+            elif preset_choice == "IPA":
+                proc.fluid = FluidProperties.ipa()
+            else:
+                proc.fluid = FluidProperties.dhf()
+            _sync_fluid_widget_keys(idx, proc.fluid)
+            st.rerun()
+
+    if compact:
+        f_c1, f_c2, f_c3 = st.columns(3)
+        f_c4, f_c5, f_c6 = st.columns(3)
+    else:
+        f_c1, f_c2, f_c3, f_c4, f_c5, f_c6 = st.columns(6)
+
+    with f_c1:
+        proc.fluid.viscosity_mpa_s = float(
+            st.number_input(
+                "Viscosity (mPa*s)",
+                min_value=0.1,
+                max_value=50.0,
+                value=float(proc.fluid.viscosity_mpa_s),
+                key=f"fvisc_{idx}",
+            )
+        )
+    with f_c2:
+        proc.fluid.surface_tension_mn_m = float(
+            st.number_input(
+                "Surface Tension (mN/m)",
+                min_value=1.0,
+                max_value=120.0,
+                value=float(proc.fluid.surface_tension_mn_m),
+                key=f"fst_{idx}",
+            )
+        )
+    with f_c3:
+        proc.fluid.evaporation_rate_um_s = float(
+            st.number_input(
+                "Evap Rate (um/s)",
+                min_value=0.0,
+                max_value=100.0,
+                value=float(proc.fluid.evaporation_rate_um_s),
+                key=f"fevap_{idx}",
+            )
+        )
+    with f_c4:
+        proc.fluid.density_kg_m3 = float(
+            st.number_input(
+                "Density (kg/m3)",
+                min_value=100.0,
+                max_value=3000.0,
+                value=float(proc.fluid.density_kg_m3),
+                key=f"fdens_{idx}",
+            )
+        )
+    with f_c5:
+        proc.fluid.conductivity_s_m = float(
+            st.number_input(
+                "Conductivity (S/m)",
+                min_value=0.0,
+                max_value=10.0,
+                value=float(proc.fluid.conductivity_s_m),
+                format="%.2e",
+                key=f"fcond_{idx}",
+            )
+        )
+    with f_c6:
+        proc.fluid.relative_permittivity = float(
+            st.number_input(
+                "Rel. Permittivity",
+                min_value=1.0,
+                max_value=200.0,
+                value=float(proc.fluid.relative_permittivity),
+                key=f"feps_{idx}",
+            )
+        )
 
 
 def _render_recipe_editor_page() -> None:
@@ -343,14 +648,12 @@ def _render_recipe_editor_page() -> None:
 
     with col3:
         st.subheader("Solver & Physics Settings")
-        cfg.grid_resolution = int(
-            st.number_input(
-                "Grid Resolution (N x N)",
-                min_value=30,
-                max_value=300,
-                value=int(cfg.grid_resolution),
-                step=10,
-            )
+        cfg.grid_resolution = st.number_input(
+            "Grid Resolution (N x N)",
+            min_value=30,
+            max_value=300,
+            value=cfg.grid_resolution,
+            step=10,
         )
         cfg.critical_dewetting_thickness_um = float(
             st.number_input(
@@ -381,6 +684,8 @@ def _render_recipe_editor_page() -> None:
         )
         st.session_state.sim_config = cfg
 
+    live_preview_slot = st.container()
+
     st.divider()
     st.subheader(f"Processes ({len(recipe.processes)})")
 
@@ -400,6 +705,9 @@ def _render_recipe_editor_page() -> None:
     with c_rem:
         if len(recipe.processes) > 1 and st.button("- Remove Last Process"):
             recipe.processes.pop()
+            popped_idx = len(recipe.processes)
+            rev_cur = int(st.session_state.get("recipe_editor_rev", 0))
+            st.session_state.pop(f"steps_base_{rev_cur}_{popped_idx}", None)
             st.rerun()
     with c_dl:
         dl_path = save_recipe_json(
@@ -420,189 +728,23 @@ def _render_recipe_editor_page() -> None:
             f"Process {idx + 1}: Arm {proc.arm_id} | {proc.fluid.name} | {proc.total_duration_s:.1f}s",
             expanded=(idx == 0),
         ):
-            p_c1, p_c2, p_c3, p_c4 = st.columns(4)
-            with p_c1:
-                proc.arm_id = int(
-                    st.selectbox(
-                        "Dispense Arm",
-                        options=[0, 1, 2, 3],
-                        index=[0, 1, 2, 3].index(proc.arm_id),
-                        format_func=lambda a: "None (Dry Spin)" if a == 0 else f"Arm {a}",
-                        key=f"arm_{idx}",
-                    )
-                )
-            with p_c2:
-                proc.flow_rate_ml_min = float(
-                    st.number_input(
-                        "Flow Rate (mL/min)",
-                        min_value=0.0,
-                        max_value=5000.0,
-                        value=float(proc.flow_rate_ml_min if proc.arm_id != 0 else 0.0),
-                        disabled=(proc.arm_id == 0),
-                        key=f"flow_{idx}",
-                    )
-                )
-            with p_c3:
-                proc.total_duration_s = float(
-                    st.number_input(
-                        "Duration (s)",
-                        min_value=0.1,
-                        max_value=300.0,
-                        value=float(proc.total_duration_s),
-                        key=f"dur_{idx}",
-                    )
-                )
-            with p_c4:
-                proc.start_from_center = st.checkbox(
-                    "Start from Center",
-                    value=proc.start_from_center,
-                    disabled=(proc.arm_id == 0),
-                    key=f"sfc_{idx}",
-                )
-
-            s_c1, s_c2, s_c3 = st.columns(3)
-            with s_c1:
-                spin_mode = st.selectbox(
-                    "Spin Mode",
-                    options=["Simple", "Speed Ramp"],
-                    index=0 if proc.spin_params.mode == "Simple" else 1,
-                    key=f"spin_mode_{idx}",
-                )
-            if spin_mode == "Simple":
-                with s_c2:
-                    rpm_val = float(
-                        st.number_input(
-                            "RPM",
-                            min_value=0.0,
-                            max_value=4000.0,
-                            value=float(proc.spin_params.rpm),
-                            key=f"rpm_{idx}",
-                        )
-                    )
-                proc.spin_params = SpinParams(mode="Simple", rpm=rpm_val)
+            prev_arm_id = proc.arm_id
+            if proc.arm_id != 0:
+                left_col, right_col = st.columns([1.25, 1.0], gap="medium")
+                with left_col:
+                    _render_process_controls(idx, proc, compact=True)
+                if proc.arm_id == 0:
+                    st.rerun()
+                with right_col:
+                    rev_cur = int(st.session_state.get("recipe_editor_rev", 0))
+                    _render_sweep_steps_fragment(idx, rev_cur)
             else:
-                with s_c2:
-                    sr_val = float(
-                        st.number_input(
-                            "Start RPM",
-                            min_value=0.0,
-                            max_value=4000.0,
-                            value=float(proc.spin_params.start_rpm),
-                            key=f"srpm_{idx}",
-                        )
-                    )
-                with s_c3:
-                    er_val = float(
-                        st.number_input(
-                            "End RPM",
-                            min_value=0.0,
-                            max_value=4000.0,
-                            value=float(proc.spin_params.end_rpm),
-                            key=f"erpm_{idx}",
-                        )
-                    )
-                proc.spin_params = SpinParams(mode="Speed Ramp", start_rpm=sr_val, end_rpm=er_val)
-
-            st.markdown("**Process FluidProperties**")
-            p_sel, p_btn, _ = st.columns([1.2, 1.0, 2.8])
-            with p_sel:
-                preset_choice = st.selectbox(
-                    "Fluid Preset",
-                    options=["DIW", "IPA", "DHF"],
-                    key=f"fpreset_{idx}",
-                )
-            with p_btn:
-                st.write("")
-                if st.button("Apply Fluid Preset", key=f"fapply_{idx}"):
-                    if preset_choice == "DIW":
-                        proc.fluid = FluidProperties.diw()
-                    elif preset_choice == "IPA":
-                        proc.fluid = FluidProperties.ipa()
-                    else:
-                        proc.fluid = FluidProperties.dhf()
-                    _sync_fluid_widget_keys(idx, proc.fluid)
+                _render_process_controls(idx, proc, compact=False)
+                if prev_arm_id == 0 and proc.arm_id != 0:
                     st.rerun()
 
-            f_c1, f_c2, f_c3, f_c4, f_c5, f_c6 = st.columns(6)
-            with f_c1:
-                proc.fluid.viscosity_mpa_s = float(
-                    st.number_input(
-                        "Viscosity (mPa*s)",
-                        min_value=0.1,
-                        max_value=50.0,
-                        value=float(proc.fluid.viscosity_mpa_s),
-                        key=f"fvisc_{idx}",
-                    )
-                )
-            with f_c2:
-                proc.fluid.surface_tension_mn_m = float(
-                    st.number_input(
-                        "Surface Tension (mN/m)",
-                        min_value=1.0,
-                        max_value=120.0,
-                        value=float(proc.fluid.surface_tension_mn_m),
-                        key=f"fst_{idx}",
-                    )
-                )
-            with f_c3:
-                proc.fluid.evaporation_rate_um_s = float(
-                    st.number_input(
-                        "Evap Rate (um/s)",
-                        min_value=0.0,
-                        max_value=100.0,
-                        value=float(proc.fluid.evaporation_rate_um_s),
-                        key=f"fevap_{idx}",
-                    )
-                )
-            with f_c4:
-                proc.fluid.density_kg_m3 = float(
-                    st.number_input(
-                        "Density (kg/m3)",
-                        min_value=100.0,
-                        max_value=3000.0,
-                        value=float(proc.fluid.density_kg_m3),
-                        key=f"fdens_{idx}",
-                    )
-                )
-            with f_c5:
-                proc.fluid.conductivity_s_m = float(
-                    st.number_input(
-                        "Conductivity (S/m)",
-                        min_value=0.0,
-                        max_value=10.0,
-                        value=float(proc.fluid.conductivity_s_m),
-                        format="%.2e",
-                        key=f"fcond_{idx}",
-                    )
-                )
-            with f_c6:
-                proc.fluid.relative_permittivity = float(
-                    st.number_input(
-                        "Rel. Permittivity",
-                        min_value=1.0,
-                        max_value=200.0,
-                        value=float(proc.fluid.relative_permittivity),
-                        key=f"feps_{idx}",
-                    )
-                )
-
-            if proc.arm_id != 0:
-                st.markdown("**Nozzle Sweep Steps (Arc % in [-100, 100], Speed % in [0, 100])**")
-                df_steps = pd.DataFrame(
-                    [{"pos": s.pos, "speed": s.speed} for s in proc.steps]
-                    or [{"pos": 0.0, "speed": 0.0}]
-                )
-                edited_df = st.data_editor(
-                    df_steps, num_rows="dynamic", key=f"steps_{idx}", use_container_width=True
-                )
-                new_steps: list[Step] = []
-                for _, row in edited_df.iterrows():
-                    if pd.isna(row["pos"]) or pd.isna(row["speed"]):
-                        continue
-                    pos_c = max(-100.0, min(100.0, float(row["pos"])))
-                    spd_c = max(0.0, min(100.0, float(row["speed"])))
-                    new_steps.append(Step(pos=pos_c, speed=spd_c))
-                proc.steps = new_steps
+    with live_preview_slot:
+        _render_live_preview_section(recipe, machine, cfg)
 
 
 def _ensure_cached_exports(result: SimulationResult, out_dir: Path) -> dict[str, Path]:
@@ -1149,25 +1291,21 @@ def _render_pre_explorer_page() -> None:
                 )
             )
         with pc4:
-            cfg.pre_defect_count = int(
-                st.number_input(
-                    "Initial Defect Count",
-                    min_value=10,
-                    max_value=100000,
-                    value=int(cfg.pre_defect_count),
-                    step=500,
-                    key="pre_ui_count",
-                )
+            cfg.pre_defect_count = st.number_input(
+                "Initial Defect Count",
+                min_value=10,
+                max_value=100000,
+                value=cfg.pre_defect_count,
+                step=500,
+                key="pre_ui_count",
             )
-            cfg.pre_seed = int(
-                st.number_input(
-                    "Fixed Random Seed",
-                    min_value=0,
-                    max_value=2_000_000_000,
-                    value=int(cfg.pre_seed),
-                    step=1,
-                    key="pre_ui_seed",
-                )
+            cfg.pre_seed = st.number_input(
+                "Fixed Random Seed",
+                min_value=0,
+                max_value=2_000_000_000,
+                value=cfg.pre_seed,
+                step=1,
+                key="pre_ui_seed",
             )
         st.session_state.sim_config = cfg
 
@@ -1763,7 +1901,7 @@ def _render_por_comparison_page() -> None:
         else 0
     )
     with ctrl1:
-        por_name = str(st.selectbox("POR Baseline Recipe", options=lib_names, index=default_por_idx))
+        por_name = st.selectbox("POR Baseline Recipe", options=lib_names, index=default_por_idx)
         st.session_state.por_recipe_name = por_name
 
     por_result = library[por_name]
@@ -1794,12 +1932,10 @@ def _render_por_comparison_page() -> None:
     metric_keys = available_metrics_for_results(results_for_report)
 
     with ctrl2:
-        metric_key = str(
-            st.selectbox(
-                "Comparison Metric",
-                options=metric_keys,
-                format_func=lambda k: f"{SUPPORTED_METRICS[k].label} ({SUPPORTED_METRICS[k].unit})",
-            )
+        metric_key = st.selectbox(
+            "Comparison Metric",
+            options=metric_keys,
+            format_func=lambda k: f"{SUPPORTED_METRICS[k].label} ({SUPPORTED_METRICS[k].unit})",
         )
     with ctrl3:
         ee_mm = float(
@@ -1878,7 +2014,7 @@ def _render_por_comparison_page() -> None:
 
     st.subheader("2D Spatial Diff Map (Candidate − POR)")
     diff_options = list(selected_cands) if selected_cands else [por_name]
-    diff_target = str(st.selectbox("Select Recipe for 2D Diff Map", options=diff_options))
+    diff_target = st.selectbox("Select Recipe for 2D Diff Map", options=diff_options)
     diff_comp = report.get_candidate(diff_target)
 
     m1, m2, m3, m4, m5, m6 = st.columns(6)
@@ -1946,9 +2082,7 @@ def _render_autotuner_page() -> None:
         "Charging (KPFM Potential)": "charging",
     }
     with c1:
-        target_label = str(
-            st.selectbox("Target Physics Module", options=list(target_labels.keys()), index=0)
-        )
+        target_label = st.selectbox("Target Physics Module", options=list(target_labels.keys()), index=0)
         target = target_labels[target_label]
     with c2:
         norm_labels: dict[str, NormalizationMode] = {
@@ -1956,9 +2090,7 @@ def _render_autotuner_page() -> None:
             "Normalized Shape (Min-Max)": "minmax",
             "Absolute Values (None)": "none",
         }
-        norm_label = str(
-            st.selectbox("Curve Normalization", options=list(norm_labels.keys()), index=0)
-        )
+        norm_label = st.selectbox("Curve Normalization", options=list(norm_labels.keys()), index=0)
         normalization = norm_labels[norm_label]
     with c3:
         edge_excl_mm = float(
@@ -1971,39 +2103,29 @@ def _render_autotuner_page() -> None:
             )
         )
     with c4:
-        cal_grid_res = int(
-            st.number_input(
-                "Calibration Grid Resolution",
-                min_value=24,
-                max_value=300,
-                value=min(80, int(cfg.grid_resolution)),
-                step=10,
-            )
+        cal_grid_res = st.number_input(
+            "Calibration Grid Resolution",
+            min_value=24,
+            max_value=300,
+            value=min(80, cfg.grid_resolution),
+            step=10,
         )
 
     s1, s2, s3, s4 = st.columns(4)
     with s1:
-        n_trials = int(
-            st.number_input("Optuna Trials", min_value=2, max_value=500, value=20, step=5)
-        )
+        n_trials = st.number_input("Optuna Trials", min_value=2, max_value=500, value=20, step=5)
     with s2:
-        n_workers = int(
-            st.number_input("Parallel Workers (ProcessPool)", min_value=1, max_value=16, value=2, step=1)
-        )
+        n_workers = st.number_input("Parallel Workers (ProcessPool)", min_value=1, max_value=16, value=2, step=1)
     with s3:
-        optuna_seed = int(
-            st.number_input("Optuna Sampler Seed", min_value=0, max_value=100000, value=42, step=1)
-        )
+        optuna_seed = st.number_input("Optuna Sampler Seed", min_value=0, max_value=100000, value=42, step=1)
     with s4:
         if target == "pre":
-            fixed_pre_seed: int | None = int(
-                st.number_input(
-                    "Fixed PRE Seed (Noise-Free)",
-                    min_value=0,
-                    max_value=2_000_000_000,
-                    value=int(cfg.pre_seed),
-                    step=1,
-                )
+            fixed_pre_seed: int | None = st.number_input(
+                "Fixed PRE Seed (Noise-Free)",
+                min_value=0,
+                max_value=2_000_000_000,
+                value=cfg.pre_seed,
+                step=1,
             )
         else:
             st.text_input("PRE Seed", value="N/A (Etching/Charging)", disabled=True)
@@ -2027,8 +2149,8 @@ def _render_autotuner_page() -> None:
                 key="cal_exp_csv",
             )
         with d2:
-            split_choice: DatasetSplit = str(  # type: ignore[assignment]
-                st.selectbox("Split", options=["train", "validation"], index=0, key="cal_split")
+            split_choice: DatasetSplit = st.selectbox(  # type: ignore[assignment]
+                "Split", options=["train", "validation"], index=0, key="cal_split"
             )
             entry_weight = float(
                 st.number_input(
@@ -2097,7 +2219,7 @@ def _render_autotuner_page() -> None:
                 "Recipe": e.recipe.name,
                 "Split": e.split,
                 "Weight": e.weight,
-                "Points": int(e.exp_radius_mm.size),
+                "Points": e.exp_radius_mm.size,
                 "Radius Range (mm)": f"{float(e.exp_radius_mm.min()):.1f} – {float(e.exp_radius_mm.max()):.1f}",
             }
             for e in dataset
@@ -2105,13 +2227,11 @@ def _render_autotuner_page() -> None:
         st.dataframe(pd.DataFrame(ds_rows), use_container_width=True, hide_index=True)
         rm1, rm2 = st.columns([2, 1])
         with rm1:
-            rem_idx = int(
-                st.selectbox(
-                    "Select Entry to Remove",
-                    options=list(range(len(dataset))),
-                    format_func=lambda i: f"{dataset[i].name} [{dataset[i].split}]",
-                    key="cal_remove_idx",
-                )
+            rem_idx = st.selectbox(
+                "Select Entry to Remove",
+                options=list(range(len(dataset))),
+                format_func=lambda i: f"{dataset[i].name} [{dataset[i].split}]",
+                key="cal_remove_idx",
             )
         with rm2:
             b_rem, b_clr = st.columns(2)
@@ -2333,7 +2453,7 @@ def _render_autotuner_page() -> None:
                 "Entry": ev.entry_name,
                 "Split": ev.split,
                 "Weight": ev.weight,
-                "Valid Points": int(ev.r_mm.size),
+                "Valid Points": ev.r_mm.size,
                 "Edge Excluded": ev.excluded_point_count,
                 "NRMSE": ev.nrmse,
                 "R²": ev.r2,
@@ -2447,20 +2567,18 @@ def _render_batch_export_page() -> None:
             {
                 "#": idx + 1,
                 "Recipe Name": item.name,
-                "Source": str(item.recipe_path.name) if item.recipe_path else "Active Editor",
+                "Source": item.recipe_path.name if item.recipe_path else "Active Editor",
             }
             for idx, item in enumerate(queue)
         ]
         st.dataframe(pd.DataFrame(q_rows), use_container_width=True, hide_index=True)
         rm1, rm2 = st.columns([2, 1])
         with rm1:
-            rem_idx = int(
-                st.selectbox(
-                    "Remove Queued Recipe",
-                    options=list(range(len(queue))),
-                    format_func=lambda i: f"#{i + 1}: {queue[i].name}",
-                    key="batch_rm_idx",
-                )
+            rem_idx = st.selectbox(
+                "Remove Queued Recipe",
+                options=list(range(len(queue))),
+                format_func=lambda i: f"#{i + 1}: {queue[i].name}",
+                key="batch_rm_idx",
             )
         with rm2:
             if st.button("Remove Selected"):
@@ -2486,26 +2604,20 @@ def _render_batch_export_page() -> None:
 
     o1, o2, o3, o4 = st.columns(4)
     with o1:
-        max_workers = int(
-            st.number_input("Worker Processes", min_value=1, max_value=16, value=2, step=1)
-        )
+        max_workers = st.number_input("Worker Processes", min_value=1, max_value=16, value=2, step=1)
     with o2:
-        grid_override = int(
-            st.number_input(
-                "Grid Resolution",
-                min_value=24,
-                max_value=400,
-                value=int(cfg.grid_resolution),
-                step=10,
-            )
+        grid_override = st.number_input(
+            "Grid Resolution",
+            min_value=24,
+            max_value=400,
+            value=cfg.grid_resolution,
+            step=10,
         )
     with o3:
         gen_por = st.checkbox("POR Comparison Summary", value=True, key="batch_por_cmp")
     with o4:
         por_options = [item.name for item in queue] if queue else ["POR"]
-        por_choice = str(
-            st.selectbox("POR Baseline Name", options=por_options, index=0, disabled=not gen_por)
-        )
+        por_choice = st.selectbox("POR Baseline Name", options=por_options, index=0, disabled=not gen_por)
 
     active_jid: str | None = st.session_state.batch_job_id
     is_running = False
@@ -2613,9 +2725,7 @@ def _render_batch_export_page() -> None:
         if report.comparison_reports:
             st.subheader(f"POR Relative Comparison Summary (POR = {report.por_recipe_name})")
             metric_keys = list(report.comparison_reports.keys())
-            sel_metric = str(
-                st.selectbox("Summary Metric", options=metric_keys, key="batch_cmp_metric")
-            )
+            sel_metric = st.selectbox("Summary Metric", options=metric_keys, key="batch_cmp_metric")
             cmp_rep = report.comparison_reports[sel_metric]
             cmp_rows = [
                 {

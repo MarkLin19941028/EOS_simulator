@@ -9,6 +9,7 @@ import plotly.graph_objects as go  # type: ignore[import-untyped]
 from plotly.subplots import make_subplots  # type: ignore[import-untyped]
 
 from eos_sim.calibration.models import CalibrationResult, SensitivityReport
+from eos_sim.core.models import Step
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
@@ -957,5 +958,58 @@ def build_calibration_residual_figure(
         title=f"Calibration Residual Diagnostics (Train NRMSE={result.best_train_nrmse:.4f})",
         height=420,
         margin={"l": 55, "r": 25, "t": 65, "b": 45},
+    )
+    return fig
+
+
+def build_sweep_steps_figure(
+    steps: Sequence[Step],
+    *,
+    process_index: int | None = None,
+) -> go.Figure:
+    """Build a real-time line chart of Nozzle Sweep Steps (Pos vs. Speed)."""
+    x = [float(s.pos) for s in steps]
+    y = [float(s.speed) for s in steps]
+    labels = [str(i + 1) for i in range(len(steps))]
+
+    fig = go.Figure()
+    if steps:
+        fig.add_trace(
+            go.Scatter(
+                x=x,
+                y=y,
+                text=labels,
+                textposition="top center",
+                mode="lines+markers+text",
+                line={"color": "#4ce8ff", "width": 2.5},
+                marker={"size": 8, "color": "#ff9500", "line": {"color": "#ffffff", "width": 1.5}},
+                name="Sweep Profile",
+                hovertemplate="Step %{text}<br>Pos: %{x:.1f}%<br>Speed: %{y:.1f}%<extra></extra>",
+            )
+        )
+
+    title = (
+        f"Process {process_index + 1} Sweep Profile"
+        if process_index is not None
+        else "Nozzle Sweep Profile"
+    )
+    fig.update_layout(
+        title=title,
+        xaxis={
+            "title": "Pos (%)",
+            "range": [-100.0, 100.0],
+            "dtick": 25,
+            "zeroline": True,
+            "zerolinecolor": "rgba(200, 200, 200, 0.4)",
+        },
+        yaxis={
+            "title": "Speed (%)",
+            "range": [0.0, 100.0],
+            "fixedrange": True,
+            "dtick": 20,
+        },
+        height=240,
+        margin={"l": 45, "r": 16, "t": 34, "b": 40},
+        showlegend=False,
     )
     return fig

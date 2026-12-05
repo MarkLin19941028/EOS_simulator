@@ -21,6 +21,10 @@ from eos_sim.physics.etching import EtchingModule, EtchingResult
 from eos_sim.physics.pre import PREModule, PREResult
 from eos_sim.physics.runner import SimulationResult, run_simulation
 from eos_sim.reporting.comparison import compare_simulation_results
+from eos_sim.ui.live_preview import (
+    build_live_preview_payload,
+    render_live_preview_html,
+)
 from eos_sim.ui.plots import (
     build_calibration_fit_figure,
     build_calibration_history_figure,
@@ -37,6 +41,7 @@ from eos_sim.ui.plots import (
     build_radial_profile_figure,
     build_sensitivity_bar_figure,
     build_spin_dry_timeseries_figure,
+    build_sweep_steps_figure,
 )
 
 UI_APP_PATH = Path(__file__).resolve().parent.parent / "eos_sim" / "ui" / "app.py"
@@ -575,3 +580,85 @@ class TestPlotlyFigures:
         assert len(at.header) >= 1 and "Batch Export Console" in at.header[0].value
         assert len(at.metric) >= 4
         assert len(at.dataframe) >= 2
+
+    def test_sweep_steps_figure_axes_and_traces(self) -> None:
+        steps = [Step(pos=-85.0, speed=0.0), Step(pos=0.0, speed=80.0), Step(pos=10.0, speed=20.0)]
+        fig = build_sweep_steps_figure(steps, process_index=0)
+        assert isinstance(fig, go.Figure)
+        assert len(fig.data) == 1
+        assert list(fig.data[0].x) == [-85.0, 0.0, 10.0]
+        assert list(fig.data[0].y) == [0.0, 80.0, 20.0]
+        assert list(fig.layout.xaxis.range) == [-100.0, 100.0]
+        assert list(fig.layout.yaxis.range) == [0.0, 100.0]
+        assert fig.layout.yaxis.fixedrange is True
+
+        empty_fig = build_sweep_steps_figure([])
+        assert isinstance(empty_fig, go.Figure)
+        assert len(empty_fig.data) == 0
+        assert list(empty_fig.layout.xaxis.range) == [-100.0, 100.0]
+        assert list(empty_fig.layout.yaxis.range) == [0.0, 100.0]
+
+    def test_live_preview_payload_and_html(self) -> None:
+        recipe = Recipe(
+            name="Live</script>Test",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=1.0,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=-80.0, speed=20.0), Step(pos=10.0, speed=20.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        machine = MachineConfig.eos()
+        cfg = SimConfig()
+        payload = build_live_preview_payload(recipe, machine, cfg)
+        assert len(payload["arms"]) == 3
+        assert [a["arm_id"] for a in payload["arms"]] == [1, 2, 3]
+        assert payload["wafer"]["radius_mm"] == pytest.approx(machine.wafer.radius_mm)
+        assert payload["wafer"]["notch_depth_mm"] == pytest.approx(machine.wafer.notch_depth_mm)
+        assert payload["wafer"]["notch_half_width_mm"] == pytest.approx(
+            machine.wafer.notch_half_width_mm
+        )
+        frames = payload["frames"]
+        assert len(frames["t"]) > 2
+        for key in (
+            "t", "proc", "state", "step", "pt", "pd", "rpm", "ang",
+            "arm", "spray", "flow", "evap", "cx", "cy", "wx", "wy",
+        ):
+            assert key in frames
+            assert len(frames[key]) == len(frames["t"])
+
+        html = render_live_preview_html(payload)
+        assert "<canvas" in html
+        assert 'id="chamberCanvas"' in html
+        assert 'id="patternCanvas"' in html
+        assert 'id="btnModeSpray"' in html
+        assert 'id="btnModeFilm"' in html
+        assert "Show Thickness" in html
+        assert "requestAnimationFrame" in html
+        assert "framePatEnd" in html
+        assert "rgba(76, 232, 255, 0.18)" not in html
+        # Embedded JSON must escape </script> so script tag isn't broken prematurely
+        assert "</script>Test" not in html
+        assert "<\\/script>Test" in html
+
+    def test_recipe_editor_renders_live_preview_order_and_moving_pattern_export(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        at = AppTest.from_file(str(UI_APP_PATH), default_timeout=30.0)
+        at.run()
+        assert not at.exception
+
+        subheaders = [sh.value for sh in at.subheader]
+        idx_tool = subheaders.index("Tool / MachineConfig")
+        idx_live = subheaders.index("Live Recipe Simulation & Moving Pattern")
+        idx_proc = next(i for i, s in enumerate(subheaders) if s.startswith("Processes ("))
+        assert idx_tool < idx_live < idx_proc
+
+        gen_btn = next(b for b in at.button if b.label == "Generate Moving Pattern PNG & CSV")
+        gen_btn.click().run()
+        assert not at.exception
