@@ -11,6 +11,7 @@ import pytest
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import FluidProperties, MachineConfig, Process, Recipe, SpinParams, Step
 from eos_sim.physics.etching import EtchingModule, EtchingResult
+from eos_sim.physics.pre import PREModule, PREResult
 from eos_sim.physics.runner import SimulationResult, run_simulation
 from eos_sim.reporting.comparison import compare_simulation_results
 from eos_sim.ui.plots import (
@@ -19,6 +20,8 @@ from eos_sim.ui.plots import (
     build_etching_heatmap_figure,
     build_film_heatmap_figure,
     build_multi_recipe_radial_figure,
+    build_pre_defect_map_figure,
+    build_pre_evolution_figure,
     build_radial_profile_figure,
     build_spin_dry_timeseries_figure,
 )
@@ -251,4 +254,89 @@ class TestPlotlyFigures:
         metric_sb = next(sb for sb in at.selectbox if sb.label == "Comparison Metric")
         assert "Etching Amount (a.u.)" in metric_sb.options
         metric_sb.set_value("Etching Amount (a.u.)").run()
+        assert not at.exception
+
+    def test_pre_figures_and_streamlit_explorer_and_comparison(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        cfg = SimConfig(
+            grid_resolution=40,
+            output_fps=10.0,
+            keyframe_fps=10.0,
+            edge_exclusion_mm=3.0,
+            pre_alpha=0.05,
+            pre_beta=0.8,
+            pre_defect_count=300,
+            pre_defect_cali=25.0,
+            pre_seed=42,
+        )
+        por_recipe = Recipe(
+            name="POR_PRE_UI",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1000.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=600.0),
+                    steps=[Step(pos=-40.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        cand_recipe = Recipe(
+            name="Cand_PRE_UI",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1800.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=1000.0),
+                    steps=[Step(pos=-40.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        por_res = run_simulation(por_recipe, MachineConfig.eos(), cfg, modules=[PREModule()])
+        cand_res = run_simulation(cand_recipe, MachineConfig.eos(), cfg, modules=[PREModule()])
+        pre_res: PREResult = por_res.module_outputs["pre"]
+
+        hm_fig = build_pre_defect_map_figure(
+            pre_res.final_cleaning_dose,
+            pre_res.final_defect_x_mm,
+            pre_res.final_defect_y_mm,
+            pre_res.final_defect_state,
+            por_res.grid,
+            edge_exclusion_mm=cfg.edge_exclusion_mm,
+        )
+        assert isinstance(hm_fig, go.Figure)
+        assert isinstance(hm_fig.data[0], go.Heatmap)
+        assert any("Edge Exclusion" in (t.name or "") for t in hm_fig.data)
+
+        ev_fig = build_pre_evolution_figure(pre_res)
+        assert isinstance(ev_fig, go.Figure)
+        assert len(ev_fig.data) == 1
+
+        at = AppTest.from_file(str(UI_APP_PATH), default_timeout=30.0)
+        at.run()
+        assert not at.exception
+
+        at.session_state["latest_pre_result"] = por_res
+        at.sidebar.radio[0].set_value("PRE & Defect Map Explorer").run()
+        assert not at.exception
+        assert len(at.header) >= 1 and "PRE & Reproducible Defect Map" in at.header[0].value
+        assert len(at.metric) >= 4
+        assert len(at.slider) >= 1
+
+        at.session_state["simulation_library"] = {
+            por_res.recipe_name: por_res,
+            cand_res.recipe_name: cand_res,
+        }
+        at.session_state["por_recipe_name"] = por_res.recipe_name
+        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff").run()
+        assert not at.exception
+        metric_sb = next(sb for sb in at.selectbox if sb.label == "Comparison Metric")
+        assert "Cleaning Dose (a.u.)" in metric_sb.options
+        metric_sb.set_value("Cleaning Dose (a.u.)").run()
         assert not at.exception

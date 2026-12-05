@@ -15,6 +15,7 @@ from eos_sim.core.config import SimConfig
 from eos_sim.core.models import FluidProperties, MachineConfig, Process, Recipe, SpinParams, Step
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.etching import EtchingModule
+from eos_sim.physics.pre import PREModule
 from eos_sim.physics.radial import build_wafer_grid, compute_radial_profile
 from eos_sim.physics.runner import run_simulation
 from eos_sim.reporting.comparison import (
@@ -219,8 +220,10 @@ class TestSimulationComparisonAndExports:
             "chemical_freshness",
             "velocity_mag_m_s",
             "etching_amount",
+            "cleaning_dose",
         }
         assert "etching_amount" not in available_metrics_for_results([res_por, res_hi])
+        assert "cleaning_dose" not in available_metrics_for_results([res_por, res_hi])
         with pytest.raises(ValueError, match="etching"):
             extract_result_field(res_por, "etching_amount")
         field, spec = extract_result_field(res_por, "film_thickness_um")
@@ -303,6 +306,49 @@ class TestSimulationComparisonAndExports:
             interval_mm=5.0,
         )
         cand = report.get_candidate("Cand_HiFlow")
+        assert cand.mean_ratio_to_por > 1.0
+        assert cand.mean_delta_pct > 0.0
+
+    def test_compare_pre_cleaning_dose_results(self) -> None:
+        def _make_recipe(name: str, flow: float) -> Recipe:
+            return Recipe(
+                name=name,
+                spin_dir="ccw",
+                processes=[
+                    Process(
+                        arm_id=1,
+                        flow_rate_ml_min=flow,
+                        total_duration_s=0.4,
+                        spin_params=SpinParams(mode="Simple", rpm=600.0),
+                        steps=[Step(pos=-30.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                        fluid=FluidProperties.diw(),
+                    )
+                ],
+            )
+
+        cfg = SimConfig(
+            grid_resolution=40,
+            output_fps=10.0,
+            keyframe_fps=5.0,
+            edge_exclusion_mm=3.0,
+            pre_defect_count=300,
+        )
+        res_por = run_simulation(
+            _make_recipe("POR_PRE", 800.0), MachineConfig.eos(), cfg, modules=[PREModule()]
+        )
+        res_hi = run_simulation(
+            _make_recipe("Cand_PRE_Hi", 2000.0), MachineConfig.eos(), cfg, modules=[PREModule()]
+        )
+        assert "cleaning_dose" in available_metrics_for_results([res_por, res_hi])
+
+        report = compare_simulation_results(
+            [res_por, res_hi],
+            por_name="POR_PRE",
+            metric_key="cleaning_dose",
+            edge_exclusion_mm=3.0,
+            interval_mm=5.0,
+        )
+        cand = report.get_candidate("Cand_PRE_Hi")
         assert cand.mean_ratio_to_por > 1.0
         assert cand.mean_delta_pct > 0.0
 

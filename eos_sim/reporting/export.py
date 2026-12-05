@@ -9,6 +9,7 @@ import numpy as np
 
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.etching import EtchingResult
+from eos_sim.physics.pre import PREResult
 from eos_sim.physics.runner import SimulationResult
 from eos_sim.reporting.comparison import PORComparisonReport
 
@@ -321,6 +322,175 @@ def render_etching_summary_png(
     ax4.set_xlabel("Radius (mm)")
     ax4.set_ylabel("Chemical Freshness (-)")
     ax4.grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    canvas.print_png(str(path))
+    return path
+
+
+def _require_pre_result(result: SimulationResult) -> PREResult:
+    pre_res = result.module_outputs.get("pre")
+    if not isinstance(pre_res, PREResult):
+        raise ValueError("SimulationResult does not contain a PREResult under 'pre'")
+    return pre_res
+
+
+def export_pre_radial_csv(filepath: str | Path, result: SimulationResult) -> Path:
+    """Write radially binned Cleaning Dose statistics to CSV."""
+    pre_res = _require_pre_result(result)
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    prof = pre_res.radial_cleaning_dose
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "radius_mm",
+                "cleaning_dose_mean",
+                "cleaning_dose_std",
+                "cleaning_dose_min",
+                "cleaning_dose_max",
+                "cell_count",
+            ]
+        )
+        for idx, r_mm in enumerate(prof.r_centers_mm):
+            writer.writerow(
+                [
+                    f"{float(r_mm):.4f}",
+                    f"{float(prof.mean[idx]):.6g}",
+                    f"{float(prof.std[idx]):.6g}",
+                    f"{float(prof.min[idx]):.6g}",
+                    f"{float(prof.max[idx]):.6g}",
+                    int(prof.counts[idx]),
+                ]
+            )
+    return path
+
+
+def export_defect_map_csv(filepath: str | Path, result: SimulationResult) -> Path:
+    """Write per-particle Defect Map coordinates, diameters, and states to CSV."""
+    pre_res = _require_pre_result(result)
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    state_labels = {0: "Attached", 1: "Suspended", 2: "Removed"}
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["x_mm", "y_mm", "dp_nm", "state", "state_label"])
+        for x_mm, y_mm, dp_nm, st in zip(
+            pre_res.final_defect_x_mm,
+            pre_res.final_defect_y_mm,
+            pre_res.final_defect_dp_nm,
+            pre_res.final_defect_state,
+            strict=True,
+        ):
+            st_int = int(st)
+            writer.writerow(
+                [
+                    f"{float(x_mm):.4f}",
+                    f"{float(y_mm):.4f}",
+                    f"{float(dp_nm):.4f}",
+                    st_int,
+                    state_labels.get(st_int, "Unknown"),
+                ]
+            )
+    return path
+
+
+def render_pre_summary_png(
+    filepath: str | Path,
+    result: SimulationResult,
+    *,
+    dpi: int = 150,
+) -> Path:
+    """Render a 4-panel PRE & Defect Map summary PNG using OO Matplotlib."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    pre_res = _require_pre_result(result)
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    fig = Figure(figsize=(11.0, 9.0), dpi=dpi)
+    canvas = FigureCanvasAgg(fig)
+
+    r_mm = m_to_mm(result.grid.wafer_radius_m)
+    extent = (-r_mm, r_mm, -r_mm, r_mm)
+
+    ax1 = fig.add_subplot(2, 2, 1)
+    d_masked = np.where(result.grid.wafer_mask, pre_res.final_cleaning_dose, np.nan)
+    im = ax1.imshow(d_masked, origin="lower", extent=extent, cmap="viridis", aspect="equal")
+    fig.colorbar(im, ax=ax1, label="Cleaning Dose (a.u.)")
+    rem_mask = pre_res.final_defect_state < 2
+    if np.any(rem_mask):
+        ax1.scatter(
+            pre_res.final_defect_x_mm[rem_mask],
+            pre_res.final_defect_y_mm[rem_mask],
+            s=4,
+            c="#ef4444",
+            alpha=0.6,
+            linewidths=0.0,
+        )
+    ax1.set_title(
+        f"{result.recipe_name} — PRE {pre_res.overall_pre_pct:.1f}% "
+        f"(Rem {pre_res.remaining_defect_count}/{pre_res.initial_defect_count})"
+    )
+    ax1.set_xlabel("X (mm)")
+    ax1.set_ylabel("Y (mm)")
+
+    ax2 = fig.add_subplot(2, 2, 2)
+    prof = pre_res.radial_cleaning_dose
+    valid = ~np.isnan(prof.mean)
+    r_v = prof.r_centers_mm[valid]
+    m_v = prof.mean[valid]
+    s_v = prof.std[valid]
+    ax2.plot(r_v, m_v, color="#0d9488", linewidth=2.0)
+    ax2.fill_between(r_v, np.maximum(0.0, m_v - s_v), m_v + s_v, alpha=0.2, color="#0d9488")
+    ax2.set_title("Radial Cleaning Dose Profile")
+    ax2.set_xlabel("Radius (mm)")
+    ax2.set_ylabel("Cleaning Dose (a.u.)")
+    ax2.grid(True, alpha=0.3)
+
+    ax3 = fig.add_subplot(2, 2, 3)
+    ax3.plot(pre_res.time_s, pre_res.pre_pct_history, color="#2563eb", linewidth=2.0)
+    ax3.set_title("Cumulative PRE (%) vs Time")
+    ax3.set_xlabel("Time (s)")
+    ax3.set_ylabel("PRE (%)")
+    ax3.set_ylim(-2.0, 105.0)
+    ax3.grid(True, alpha=0.3)
+
+    ax4 = fig.add_subplot(2, 2, 4)
+    theta = np.linspace(0.0, 2.0 * np.pi, 181)
+    ax4.plot(r_mm * np.cos(theta), r_mm * np.sin(theta), color="#64748b", linewidth=1.2)
+    att = pre_res.final_defect_state == 0
+    susp = pre_res.final_defect_state == 1
+    if np.any(att):
+        ax4.scatter(
+            pre_res.final_defect_x_mm[att],
+            pre_res.final_defect_y_mm[att],
+            s=6,
+            c="#dc2626",
+            alpha=0.7,
+            label="Attached",
+        )
+    if np.any(susp):
+        ax4.scatter(
+            pre_res.final_defect_x_mm[susp],
+            pre_res.final_defect_y_mm[susp],
+            s=6,
+            c="#0284c7",
+            alpha=0.7,
+            label="Suspended",
+        )
+    ax4.set_aspect("equal")
+    ax4.set_xlim(-r_mm * 1.05, r_mm * 1.05)
+    ax4.set_ylim(-r_mm * 1.05, r_mm * 1.05)
+    ax4.set_title("Final Remaining Defect Map")
+    ax4.set_xlabel("X (mm)")
+    ax4.set_ylabel("Y (mm)")
+    if np.any(att) or np.any(susp):
+        ax4.legend(loc="upper right", fontsize=8)
 
     fig.tight_layout()
     canvas.print_png(str(path))

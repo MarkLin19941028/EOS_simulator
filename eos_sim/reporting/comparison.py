@@ -39,6 +39,13 @@ def _extract_etching_field(result: SimulationResult) -> NDArray[np.float64]:
     return np.asarray(etch_res.final_etch_amount, dtype=np.float64)
 
 
+def _extract_cleaning_dose_field(result: SimulationResult) -> NDArray[np.float64]:
+    pre_res = result.module_outputs.get("pre")
+    if pre_res is None:
+        raise ValueError("SimulationResult does not include 'pre' module output")
+    return np.asarray(pre_res.final_cleaning_dose, dtype=np.float64)
+
+
 _METRIC_ACCESSORS: dict[str, _MetricAccessor] = {
     "film_thickness_um": _MetricAccessor(
         spec=MetricSpec(key="film_thickness_um", label="Liquid Film Thickness", unit="um"),
@@ -64,6 +71,11 @@ _METRIC_ACCESSORS: dict[str, _MetricAccessor] = {
         spec=MetricSpec(key="etching_amount", label="Etching Amount", unit="a.u."),
         extractor=_extract_etching_field,
         is_available=lambda r: "etching" in r.module_outputs,
+    ),
+    "cleaning_dose": _MetricAccessor(
+        spec=MetricSpec(key="cleaning_dose", label="Cleaning Dose", unit="a.u."),
+        extractor=_extract_cleaning_dose_field,
+        is_available=lambda r: "pre" in r.module_outputs,
     ),
 }
 

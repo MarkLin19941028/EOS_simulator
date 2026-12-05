@@ -1,0 +1,484 @@
+"""Coupled 2D Particle Removal Efficiency (PRE) and reproducible Defect Map module."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Callable
+
+from numba import njit, prange  # type: ignore[import-untyped]
+import numpy as np
+from numpy.typing import NDArray
+
+from eos_sim.core.config import SimConfigSI
+from eos_sim.core.kinematics import KinematicsState
+from eos_sim.core.units import m_to_mm, mm_to_m
+from eos_sim.physics.film_solver import FilmSolverState
+from eos_sim.physics.radial import RadialProfile, WaferGrid, compute_radial_profile
+
+_DRY_EPS_M = 1.0e-12
+_REF_SURFACE_TENSION_MN_M = 72.8
+
+
+@dataclass(frozen=True)
+class PREKeyframe:
+    """Lightweight cleaning-dose and defect-state snapshot for Time Scrubber and MP4."""
+
+    time_s: float
+    rpm: float
+    nozzle_pos_wafer_mm: tuple[float, float] | None
+    cleaning_dose: NDArray[np.float32]
+    defect_x_mm: NDArray[np.float32]
+    defect_y_mm: NDArray[np.float32]
+    defect_state: NDArray[np.int8]
+    pre_pct: float
+
+
+@dataclass(frozen=True)
+class PREResult:
+    """Final coupled PRE and Defect Map output returned via SimulationResult.module_outputs."""
+
+    final_cleaning_dose: NDArray[np.float64]
+    radial_cleaning_dose: RadialProfile
+    initial_defect_count: int
+    remaining_defect_count: int
+    removed_defect_count: int
+    overall_pre_pct: float
+    final_defect_x_mm: NDArray[np.float64]
+    final_defect_y_mm: NDArray[np.float64]
+    final_defect_dp_nm: NDArray[np.float64]
+    final_defect_state: NDArray[np.int8]
+    time_s: NDArray[np.float64]
+    pre_pct_history: NDArray[np.float64]
+    keyframes: tuple[PREKeyframe, ...]
+    seed: int
+
+
+@njit(parallel=True, cache=True)  # type: ignore[untyped-decorator]
+def _accumulate_cleaning_dose_kernel(
+    dose: NDArray[np.float64],
+    instant_rate: NDArray[np.float64],
+    h_m: NDArray[np.float64],
+    tau_w_pa: NDArray[np.float64],
+    x_m: NDArray[np.float64],
+    y_m: NDArray[np.float64],
+    wafer_mask: NDArray[np.bool_],
+    dt_s: float,
+    pre_alpha: float,
+    pre_beta: float,
+    q_ratio: float,
+    sigma_m: float,
+    has_nozzle: bool,
+    nozzle_x_m: float,
+    nozzle_y_m: float,
+) -> None:
+    """Compute instantaneous hydrodynamic + impingement cleaning rate and accumulate dose."""
+    n = dose.shape[0]
+    use_imp = has_nozzle and (pre_beta > 0.0) and (q_ratio > 0.0) and (sigma_m > 0.0)
+    inv_two_sig2 = (1.0 / (2.0 * sigma_m * sigma_m)) if use_imp else 0.0
+    cutoff_r2 = (4.5 * sigma_m) ** 2 if use_imp else 0.0
+
+    for i in prange(n):
+        for j in range(n):
+            if (not wafer_mask[i, j]) or (h_m[i, j] <= _DRY_EPS_M):
+                instant_rate[i, j] = 0.0
+                continue
+
+            r_shear = pre_alpha * tau_w_pa[i, j]
+            r_imp = 0.0
+            if use_imp:
+                dx_n = x_m[i, j] - nozzle_x_m
+                dy_n = y_m[i, j] - nozzle_y_m
+                r2 = dx_n * dx_n + dy_n * dy_n
+                if r2 <= cutoff_r2:
+                    r_imp = pre_beta * q_ratio * math.exp(-r2 * inv_two_sig2)
+
+            r_total = r_shear + r_imp
+            if r_total < 0.0:
+                r_total = 0.0
+            instant_rate[i, j] = r_total
+            dose[i, j] += r_total * dt_s
+
+
+@njit(parallel=True, cache=True)  # type: ignore[untyped-decorator]
+def _update_defects_kernel(
+    px_m: NDArray[np.float64],
+    py_m: NDArray[np.float64],
+    d_crit: NDArray[np.float64],
+    state: NDArray[np.int8],
+    u_rand: NDArray[np.float64],
+    instant_rate: NDArray[np.float64],
+    h_m: NDArray[np.float64],
+    ux_m_s: NDArray[np.float64],
+    uy_m_s: NDArray[np.float64],
+    wafer_radius_m: float,
+    dx_m: float,
+    h_crit_m: float,
+    dt_s: float,
+    defect_cali: float,
+    trans_sensitivity: float,
+    redep_coeff: float,
+    f_st: float,
+) -> int:
+    """Advance particle detachment, continuum-velocity transport, and re-deposition."""
+    n_particles = state.shape[0]
+    n_grid = instant_rate.shape[0]
+    inv_dx = 1.0 / dx_m
+    r2_wafer = wafer_radius_m * wafer_radius_m
+    removed_count = 0
+
+    for p in prange(n_particles):
+        st = state[p]
+        if st >= 2:
+            removed_count += 1
+            continue
+
+        x = px_m[p]
+        y = py_m[p]
+
+        col_j = int(math.floor((x + wafer_radius_m) * inv_dx))
+        if col_j < 0:
+            col_j = 0
+        elif col_j >= n_grid:
+            col_j = n_grid - 1
+
+        row_i = int(math.floor((y + wafer_radius_m) * inv_dx))
+        if row_i < 0:
+            row_i = 0
+        elif row_i >= n_grid:
+            row_i = n_grid - 1
+
+        local_rate = instant_rate[row_i, col_j]
+
+        if st == 0:
+            if local_rate > 0.0:
+                k_desorp = defect_cali * local_rate / d_crit[p]
+                p_desorp = 1.0 - math.exp(-k_desorp * dt_s)
+                if u_rand[p] < p_desorp:
+                    state[p] = 1
+        elif st == 1:
+            x_new = x + trans_sensitivity * ux_m_s[row_i, col_j] * dt_s
+            y_new = y + trans_sensitivity * uy_m_s[row_i, col_j] * dt_s
+            if (x_new * x_new + y_new * y_new) > r2_wafer:
+                px_m[p] = x_new
+                py_m[p] = y_new
+                state[p] = 2
+                removed_count += 1
+                continue
+
+            px_m[p] = x_new
+            py_m[p] = y_new
+
+            col_new = int(math.floor((x_new + wafer_radius_m) * inv_dx))
+            if col_new < 0:
+                col_new = 0
+            elif col_new >= n_grid:
+                col_new = n_grid - 1
+
+            row_new = int(math.floor((y_new + wafer_radius_m) * inv_dx))
+            if row_new < 0:
+                row_new = 0
+            elif row_new >= n_grid:
+                row_new = n_grid - 1
+
+            if h_m[row_new, col_new] < h_crit_m:
+                state[p] = 0
+            elif redep_coeff > 0.0:
+                rate_new = instant_rate[row_new, col_new]
+                k_redep = redep_coeff * f_st * math.exp(-rate_new)
+                p_redep = 1.0 - math.exp(-k_redep * dt_s)
+                if u_rand[p] < p_redep:
+                    state[p] = 0
+
+    return removed_count
+
+
+def _to_nozzle_mm_tuple(kin_state: KinematicsState) -> tuple[float, float] | None:
+    if kin_state.nozzle_pos_wafer_mm is None:
+        return None
+    return (float(kin_state.nozzle_pos_wafer_mm[0]), float(kin_state.nozzle_pos_wafer_mm[1]))
+
+
+def _advance_cadence(next_t: float, elapsed_s: float, interval_s: float) -> float:
+    while next_t <= elapsed_s + 1.0e-12:
+        next_t += interval_s
+    return next_t
+
+
+class PREModule:
+    """CoupledPhysicsModule predicting dt-invariant PRE% and reproducible Defect Maps."""
+
+    name: str = "pre"
+
+    def __init__(
+        self,
+        *,
+        record_keyframes: bool = True,
+        frame_callback: Callable[[PREKeyframe], None] | None = None,
+        frame_callback_fps: float | None = None,
+    ) -> None:
+        self._record_keyframes = record_keyframes
+        self._frame_callback = frame_callback
+        self._frame_callback_fps = frame_callback_fps
+
+        self._dose: NDArray[np.float64] | None = None
+        self._instant_rate: NDArray[np.float64] | None = None
+        self._px_m: NDArray[np.float64] | None = None
+        self._py_m: NDArray[np.float64] | None = None
+        self._dp_nm: NDArray[np.float64] | None = None
+        self._d_crit: NDArray[np.float64] | None = None
+        self._state: NDArray[np.int8] | None = None
+        self._rng: np.random.Generator | None = None
+        self._seed: int = 0
+
+        self._elapsed_s: float = 0.0
+        self._pre_pct: float = 0.0
+        self._removed_count: int = 0
+        self._last_rpm: float = 0.0
+        self._last_nozzle_mm: tuple[float, float] | None = None
+
+        self._time_history: list[float] = []
+        self._pre_history: list[float] = []
+        self._keyframes: list[PREKeyframe] = []
+
+        self._next_log_s: float = 0.0
+        self._next_kf_s: float = 0.0
+        self._next_cb_s: float = 0.0
+
+    def _callback_interval_s(self, sim_config_si: SimConfigSI) -> float:
+        cb_fps = (
+            self._frame_callback_fps
+            if self._frame_callback_fps is not None
+            else sim_config_si.output_fps
+        )
+        return 1.0 / max(1.0e-6, cb_fps)
+
+    def _make_keyframe(
+        self,
+        time_s: float,
+        rpm: float,
+        nozzle_mm: tuple[float, float] | None,
+    ) -> PREKeyframe:
+        assert self._dose is not None
+        assert self._px_m is not None
+        assert self._py_m is not None
+        assert self._state is not None
+        scale_mm = m_to_mm(1.0)
+        return PREKeyframe(
+            time_s=time_s,
+            rpm=rpm,
+            nozzle_pos_wafer_mm=nozzle_mm,
+            cleaning_dose=self._dose.astype(np.float32),
+            defect_x_mm=(self._px_m * scale_mm).astype(np.float32),
+            defect_y_mm=(self._py_m * scale_mm).astype(np.float32),
+            defect_state=self._state.copy(),
+            pre_pct=self._pre_pct,
+        )
+
+    def _init_particles(self, grid: WaferGrid, sim_config_si: SimConfigSI) -> None:
+        self._seed = int(sim_config_si.pre_seed)
+        rng = np.random.default_rng(self._seed)
+        self._rng = rng
+
+        count = int(sim_config_si.pre_defect_count)
+        phis = rng.uniform(0.0, 2.0 * math.pi, size=count)
+        radii_m = grid.wafer_radius_m * np.sqrt(rng.uniform(0.0, 1.0, size=count))
+        self._px_m = (radii_m * np.cos(phis)).astype(np.float64)
+        self._py_m = (radii_m * np.sin(phis)).astype(np.float64)
+
+        dp_nm = rng.lognormal(mean=2.8, sigma=0.4, size=count).astype(np.float64)
+        self._dp_nm = dp_nm
+        self._d_crit = np.clip(50.0 / np.maximum(dp_nm, 1.0), 0.2, 20.0).astype(np.float64)
+        self._state = np.zeros(count, dtype=np.int8)
+
+    def _ensure_initialized(
+        self,
+        grid: WaferGrid,
+        kin_state: KinematicsState,
+        sim_config_si: SimConfigSI,
+    ) -> None:
+        if self._dose is not None:
+            return
+        n = grid.resolution
+        self._dose = np.zeros((n, n), dtype=np.float64)
+        self._instant_rate = np.zeros((n, n), dtype=np.float64)
+        self._init_particles(grid, sim_config_si)
+
+        self._time_history = [0.0]
+        self._pre_history = [0.0]
+        self._next_log_s = sim_config_si.report_log_interval_s
+
+        kf_interval = 1.0 / max(1.0e-6, sim_config_si.keyframe_fps)
+        cb_interval = self._callback_interval_s(sim_config_si)
+
+        if self._record_keyframes or self._frame_callback is not None:
+            kf0 = self._make_keyframe(0.0, kin_state.rpm, _to_nozzle_mm_tuple(kin_state))
+            if self._record_keyframes:
+                self._keyframes.append(kf0)
+                self._next_kf_s = kf_interval
+            if self._frame_callback is not None:
+                self._frame_callback(kf0)
+                self._next_cb_s = cb_interval
+
+    def on_step(
+        self,
+        dt_s: float,
+        film_state: FilmSolverState,
+        kin_state: KinematicsState,
+        grid: WaferGrid,
+        sim_config_si: SimConfigSI,
+    ) -> None:
+        """Advance cleaning dose and particle detachment/transport over sub-step dt_s."""
+        if dt_s <= 0.0:
+            return
+        self._ensure_initialized(grid, kin_state, sim_config_si)
+        assert self._dose is not None
+        assert self._instant_rate is not None
+        assert self._px_m is not None
+        assert self._py_m is not None
+        assert self._d_crit is not None
+        assert self._state is not None
+        assert self._rng is not None
+
+        nozzle_m = kin_state.nozzle_pos_wafer_m
+        has_nozzle = (kin_state.flow_rate_m3_s > 0.0) and (nozzle_m is not None)
+        q_ratio = (
+            float(kin_state.flow_rate_m3_s) / max(1.0e-12, sim_config_si.pre_q_ref_m3_s)
+            if has_nozzle
+            else 0.0
+        )
+        nx = float(nozzle_m[0]) if nozzle_m is not None else 0.0
+        ny = float(nozzle_m[1]) if nozzle_m is not None else 0.0
+
+        _accumulate_cleaning_dose_kernel(
+            self._dose,
+            self._instant_rate,
+            film_state.h_m,
+            film_state.tau_w_pa,
+            grid.x_m,
+            grid.y_m,
+            grid.wafer_mask,
+            float(dt_s),
+            sim_config_si.pre_alpha,
+            sim_config_si.pre_beta,
+            q_ratio,
+            max(1.0e-6, sim_config_si.pre_grid_size_m),
+            has_nozzle,
+            nx,
+            ny,
+        )
+
+        st_mn_m = (
+            kin_state.fluid.surface_tension_mn_m
+            if kin_state.fluid is not None
+            else _REF_SURFACE_TENSION_MN_M
+        )
+        f_st = math.sqrt(_REF_SURFACE_TENSION_MN_M / max(st_mn_m, 1.0))
+
+        u_rand = self._rng.random((self._state.shape[0],))
+        removed = int(
+            _update_defects_kernel(
+                self._px_m,
+                self._py_m,
+                self._d_crit,
+                self._state,
+                u_rand,
+                self._instant_rate,
+                film_state.h_m,
+                film_state.ux_m_s,
+                film_state.uy_m_s,
+                grid.wafer_radius_m,
+                grid.dx_m,
+                sim_config_si.critical_dewetting_thickness_m,
+                float(dt_s),
+                sim_config_si.pre_defect_cali,
+                sim_config_si.pre_trans_sensitivity,
+                sim_config_si.pre_redep_coeff,
+                f_st,
+            )
+        )
+        self._removed_count = removed
+        total_n = self._state.shape[0]
+        self._pre_pct = (100.0 * removed / float(total_n)) if total_n > 0 else 0.0
+
+        self._elapsed_s += float(dt_s)
+        self._last_rpm = kin_state.rpm
+        self._last_nozzle_mm = _to_nozzle_mm_tuple(kin_state)
+
+        if self._elapsed_s + 1.0e-12 >= self._next_log_s:
+            self._time_history.append(self._elapsed_s)
+            self._pre_history.append(self._pre_pct)
+            self._next_log_s = _advance_cadence(
+                self._next_log_s, self._elapsed_s, sim_config_si.report_log_interval_s
+            )
+
+        need_kf = self._record_keyframes and (self._elapsed_s + 1.0e-12 >= self._next_kf_s)
+        need_cb = self._frame_callback is not None and (
+            self._elapsed_s + 1.0e-12 >= self._next_cb_s
+        )
+        if need_kf or need_cb:
+            kf = self._make_keyframe(self._elapsed_s, self._last_rpm, self._last_nozzle_mm)
+            if need_kf:
+                self._keyframes.append(kf)
+                kf_interval = 1.0 / max(1.0e-6, sim_config_si.keyframe_fps)
+                self._next_kf_s = _advance_cadence(self._next_kf_s, self._elapsed_s, kf_interval)
+            if need_cb and self._frame_callback is not None:
+                self._frame_callback(kf)
+                cb_interval = self._callback_interval_s(sim_config_si)
+                self._next_cb_s = _advance_cadence(self._next_cb_s, self._elapsed_s, cb_interval)
+
+    def finalize(self, grid: WaferGrid, sim_config_si: SimConfigSI) -> PREResult:
+        """Compute final radial cleaning dose profile and defect statistics."""
+        if self._dose is None:
+            self._dose = np.zeros((grid.resolution, grid.resolution), dtype=np.float64)
+            self._instant_rate = np.zeros((grid.resolution, grid.resolution), dtype=np.float64)
+            self._init_particles(grid, sim_config_si)
+            self._time_history = [0.0]
+            self._pre_history = [0.0]
+
+        assert self._px_m is not None
+        assert self._py_m is not None
+        assert self._dp_nm is not None
+        assert self._state is not None
+
+        initial_n = int(self._state.shape[0])
+        removed_n = int(np.count_nonzero(self._state >= 2))
+        remaining_n = initial_n - removed_n
+        pre_pct = (100.0 * removed_n / float(initial_n)) if initial_n > 0 else 0.0
+        self._removed_count = removed_n
+        self._pre_pct = pre_pct
+
+        if not self._time_history or self._elapsed_s > self._time_history[-1] + 1.0e-12:
+            self._time_history.append(self._elapsed_s)
+            self._pre_history.append(pre_pct)
+
+        if self._record_keyframes and (
+            not self._keyframes or self._elapsed_s > self._keyframes[-1].time_s + 1.0e-12
+        ):
+            self._keyframes.append(
+                self._make_keyframe(self._elapsed_s, self._last_rpm, self._last_nozzle_mm)
+            )
+
+        radial_dose = compute_radial_profile(
+            self._dose,
+            grid,
+            interval_mm=m_to_mm(sim_config_si.report_interval_m),
+            edge_exclusion_mm=m_to_mm(sim_config_si.edge_exclusion_m),
+        )
+        scale_mm = m_to_mm(1.0)
+        return PREResult(
+            final_cleaning_dose=self._dose.copy(),
+            radial_cleaning_dose=radial_dose,
+            initial_defect_count=initial_n,
+            remaining_defect_count=remaining_n,
+            removed_defect_count=removed_n,
+            overall_pre_pct=pre_pct,
+            final_defect_x_mm=(self._px_m * scale_mm).astype(np.float64),
+            final_defect_y_mm=(self._py_m * scale_mm).astype(np.float64),
+            final_defect_dp_nm=self._dp_nm.copy(),
+            final_defect_state=self._state.copy(),
+            time_s=np.asarray(self._time_history, dtype=np.float64),
+            pre_pct_history=np.asarray(self._pre_history, dtype=np.float64),
+            keyframes=tuple(self._keyframes),
+            seed=self._seed,
+        )

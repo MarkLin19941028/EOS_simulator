@@ -9,6 +9,7 @@ import plotly.graph_objects as go  # type: ignore[import-untyped]
 
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.etching import EtchingResult
+from eos_sim.physics.pre import PREResult
 from eos_sim.physics.radial import RadialProfile, WaferGrid
 from eos_sim.physics.runner import FilmKeyframe, TimeSeriesDiagnostics
 from eos_sim.reporting.comparison import CandidateComparison, PORComparisonReport
@@ -532,6 +533,95 @@ def build_etching_evolution_figure(etch_result: EtchingResult) -> go.Figure:
         title="Cumulative Mean Etching Evolution",
         xaxis_title="Time (s)",
         yaxis_title="Mean Etching Amount (a.u.)",
+        height=380,
+        margin={"l": 50, "r": 25, "t": 45, "b": 45},
+    )
+    return fig
+
+
+def build_pre_defect_map_figure(
+    dose_2d: np.ndarray,
+    defect_x_mm: np.ndarray,
+    defect_y_mm: np.ndarray,
+    defect_state: np.ndarray,
+    grid: WaferGrid,
+    *,
+    title: str = "2D Cleaning Dose & Defect Map",
+    vmax_dose: float | None = None,
+    nozzle_pos_wafer_mm: tuple[float, float] | None = None,
+    edge_exclusion_mm: float = 0.0,
+    max_scatter_points: int = 4000,
+) -> go.Figure:
+    """Build an interactive 2D Cleaning Dose heatmap overlaid with remaining defect states."""
+    z_masked = np.where(grid.wafer_mask, np.asarray(dose_2d, dtype=np.float64), np.nan)
+    fig = go.Figure()
+    fig.add_trace(
+        go.Heatmap(
+            x=grid.x_1d_mm,
+            y=grid.y_1d_mm,
+            z=z_masked,
+            colorscale="Viridis",
+            zmin=0.0,
+            zmax=vmax_dose,
+            colorbar={"title": "Cleaning Dose (a.u.)"},
+            hovertemplate="x: %{x:.1f} mm<br>y: %{y:.1f} mm<br>dose: %{z:.4g}<extra></extra>",
+            name="Cleaning Dose",
+        )
+    )
+
+    states = np.asarray(defect_state)
+    xs = np.asarray(defect_x_mm)
+    ys = np.asarray(defect_y_mm)
+    for st_val, st_label, color in (
+        (0, "Attached Defects", "#ef4444"),
+        (1, "Suspended Defects", "#38bdf8"),
+    ):
+        idx = np.nonzero(states == st_val)[0]
+        if idx.size == 0:
+            continue
+        if idx.size > max_scatter_points:
+            step = max(1, idx.size // max_scatter_points)
+            idx = idx[::step]
+        fig.add_trace(
+            go.Scattergl(
+                x=xs[idx],
+                y=ys[idx],
+                mode="markers",
+                marker={"size": 4, "color": color, "opacity": 0.78},
+                name=f"{st_label} ({int(np.count_nonzero(states == st_val))})",
+                hovertemplate=(
+                    f"{st_label}<br>x: %{{x:.1f}} mm<br>y: %{{y:.1f}} mm<extra></extra>"
+                ),
+            )
+        )
+
+    _add_wafer_overlays_and_layout(
+        fig,
+        grid,
+        title=title,
+        nozzle_pos_wafer_mm=nozzle_pos_wafer_mm,
+        edge_exclusion_mm=edge_exclusion_mm,
+    )
+    return fig
+
+
+def build_pre_evolution_figure(pre_result: PREResult) -> go.Figure:
+    """Build an interactive time-series plot of Particle Removal Efficiency (PRE%)."""
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=pre_result.time_s,
+            y=pre_result.pre_pct_history,
+            mode="lines",
+            line={"color": "#2563eb", "width": 2.5},
+            name="PRE (%)",
+            hovertemplate="t: %{x:.2f} s<br>PRE: %{y:.2f}%<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        title="Cumulative Particle Removal Efficiency (PRE%)",
+        xaxis_title="Time (s)",
+        yaxis={"title": "PRE (%)", "range": [-2.0, 105.0]},
         height=380,
         margin={"l": 50, "r": 25, "t": 45, "b": 45},
     )

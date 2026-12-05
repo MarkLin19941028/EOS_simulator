@@ -12,6 +12,7 @@ from numpy.typing import NDArray
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import MachineConfig, Recipe
 from eos_sim.physics.etching import EtchingKeyframe, EtchingModule
+from eos_sim.physics.pre import PREKeyframe, PREModule
 from eos_sim.physics.runner import CoupledPhysicsModule, FilmKeyframe, SimulationResult, run_simulation
 
 # 5-stop Viridis-like and Plasma-like RGB keyframes mapped to BGR for OpenCV
@@ -272,6 +273,60 @@ class StreamingEtchingVideoWriter(_BaseWaferVideoWriter):
         self._finalize_and_write(tile, keyframe.nozzle_pos_wafer_mm, hud)
 
 
+class StreamingPREVideoWriter(_BaseWaferVideoWriter):
+    """Streams PREKeyframe dose and remaining defect snapshots directly to MP4."""
+
+    def __init__(
+        self,
+        filepath: str | Path,
+        *,
+        fps: float = 30.0,
+        frame_size: tuple[int, int] = (720, 720),
+        wafer_radius_mm: float = 150.0,
+        vmax_dose: float | None = None,
+    ) -> None:
+        super().__init__(filepath, fps=fps, frame_size=frame_size, wafer_radius_mm=wafer_radius_mm)
+        self._fixed_vmax = float(vmax_dose) if vmax_dose is not None else None
+        self._running_vmax = 1.0e-6
+
+    def __enter__(self) -> StreamingPREVideoWriter:
+        return self
+
+    def on_frame(self, keyframe: PREKeyframe) -> None:
+        """Render one PREKeyframe into the reusable BGR canvas and write it to disk."""
+        self._canvas[:, :] = _BG_COLOR_BGR
+        frame_max = float(np.max(keyframe.cleaning_dose)) if keyframe.cleaning_dose.size > 0 else 0.0
+        if self._fixed_vmax is not None:
+            vmax = max(1.0e-9, self._fixed_vmax)
+        else:
+            self._running_vmax = max(self._running_vmax, frame_max)
+            vmax = self._running_vmax
+
+        tile, _ = self._render_scalar_tile(keyframe.cleaning_dose, vmax, _VIRIDIS_BGR_LUT)
+
+        scale = self._plot_size / (2.0 * self.wafer_radius_mm)
+        states = keyframe.defect_state
+        xs = keyframe.defect_x_mm
+        ys = keyframe.defect_y_mm
+        rem_idx = np.nonzero(states < 2)[0]
+        if rem_idx.size > 4000:
+            step = max(1, rem_idx.size // 4000)
+            rem_idx = rem_idx[::step]
+        for idx in rem_idx:
+            px = int(round((float(xs[idx]) + self.wafer_radius_mm) * scale))
+            py = int(round((self.wafer_radius_mm - float(ys[idx])) * scale))
+            if 0 <= px < self._plot_size and 0 <= py < self._plot_size:
+                color = (40, 40, 235) if int(states[idx]) == 0 else (255, 212, 0)
+                cv2.circle(tile, (px, py), 2, color, -1, cv2.LINE_AA)
+
+        rem_count = int(np.count_nonzero(states < 2))
+        hud = (
+            f"t={keyframe.time_s:5.2f}s | {keyframe.rpm:5.0f} RPM | "
+            f"PRE={keyframe.pre_pct:5.1f}% | Rem={rem_count}"
+        )
+        self._finalize_and_write(tile, keyframe.nozzle_pos_wafer_mm, hud)
+
+
 def export_simulation_video(
     filepath: str | Path,
     recipe: Recipe,
@@ -343,6 +398,47 @@ def export_etching_video(
             machine,
             cfg,
             modules=[etch_mod],
+            initial_film_thickness_um=initial_film_thickness_um,
+            initial_freshness=initial_freshness,
+            record_keyframes=False,
+        )
+
+    return result, out_path
+
+
+def export_pre_video(
+    filepath: str | Path,
+    recipe: Recipe,
+    machine_config: MachineConfig | None = None,
+    sim_config: SimConfig | None = None,
+    *,
+    frame_size: tuple[int, int] = (720, 720),
+    vmax_dose: float | None = None,
+    initial_film_thickness_um: float = 0.0,
+    initial_freshness: float = 0.0,
+) -> tuple[SimulationResult, Path]:
+    """Run simulation with PREModule while streaming Defect Map frames directly to MP4."""
+    machine = machine_config if machine_config is not None else MachineConfig.eos()
+    cfg = sim_config if sim_config is not None else SimConfig()
+    out_path = Path(filepath)
+
+    with StreamingPREVideoWriter(
+        out_path,
+        fps=cfg.output_fps,
+        frame_size=frame_size,
+        wafer_radius_mm=machine.wafer.radius_mm,
+        vmax_dose=vmax_dose,
+    ) as writer:
+        pre_mod = PREModule(
+            record_keyframes=False,
+            frame_callback=writer.on_frame,
+            frame_callback_fps=cfg.output_fps,
+        )
+        result = run_simulation(
+            recipe,
+            machine,
+            cfg,
+            modules=[pre_mod],
             initial_film_thickness_um=initial_film_thickness_um,
             initial_freshness=initial_freshness,
             record_keyframes=False,

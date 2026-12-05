@@ -30,6 +30,7 @@ from eos_sim.core.recipe_io import (
     save_recipe_json,
 )
 from eos_sim.physics.etching import EtchingResult
+from eos_sim.physics.pre import PREResult
 from eos_sim.physics.runner import SimulationResult
 from eos_sim.reporting.comparison import (
     SUPPORTED_METRICS,
@@ -41,11 +42,14 @@ from eos_sim.reporting.comparison import (
 from eos_sim.reporting.export import (
     export_comparison_radial_csv,
     export_comparison_summary_csv,
+    export_defect_map_csv,
     export_etching_radial_csv,
+    export_pre_radial_csv,
     export_radial_profile_csv,
     export_time_series_csv,
     render_etching_summary_png,
     render_film_summary_png,
+    render_pre_summary_png,
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobStatus
 from eos_sim.ui.plots import (
@@ -54,6 +58,8 @@ from eos_sim.ui.plots import (
     build_etching_heatmap_figure,
     build_film_heatmap_figure,
     build_multi_recipe_radial_figure,
+    build_pre_defect_map_figure,
+    build_pre_evolution_figure,
     build_radial_profile_figure,
     build_spin_dry_timeseries_figure,
 )
@@ -138,6 +144,18 @@ def _init_session_state() -> None:
         st.session_state.etching_exported_key = None
     if "etching_exported_files" not in st.session_state:
         st.session_state.etching_exported_files = {}
+    if "pre_job_id" not in st.session_state:
+        st.session_state.pre_job_id = None
+    if "pre_job_error" not in st.session_state:
+        st.session_state.pre_job_error = None
+    if "latest_pre_result" not in st.session_state:
+        st.session_state.latest_pre_result = None
+    if "latest_pre_video_path" not in st.session_state:
+        st.session_state.latest_pre_video_path = None
+    if "pre_exported_key" not in st.session_state:
+        st.session_state.pre_exported_key = None
+    if "pre_exported_files" not in st.session_state:
+        st.session_state.pre_exported_files = {}
 
 
 def _register_library_result(res: SimulationResult) -> str:
@@ -958,6 +976,303 @@ def _render_etching_explorer_page() -> None:
         st.video(str(st.session_state.latest_etching_video_path))
 
 
+def _ensure_cached_pre_exports(result: SimulationResult, out_dir: Path) -> dict[str, Path]:
+    """Generate PRE CSV, Defect Map CSV, and OO PNG artifacts once per result."""
+    res_key = id(result)
+    if st.session_state.pre_exported_key == res_key and st.session_state.pre_exported_files:
+        return dict(st.session_state.pre_exported_files)
+    files = {
+        "pre_radial_csv": export_pre_radial_csv(out_dir / "pre_radial.csv", result),
+        "defect_csv": export_defect_map_csv(out_dir / "defect_map.csv", result),
+        "pre_png": render_pre_summary_png(out_dir / "pre_summary.png", result),
+    }
+    st.session_state.pre_exported_key = res_key
+    st.session_state.pre_exported_files = files
+    return files
+
+
+def _submit_pre_job(
+    mgr: BackgroundJobManager,
+    recipe: Recipe,
+    machine: MachineConfig,
+    cfg: SimConfig,
+    mp4_target: Path | None,
+) -> None:
+    """Submit a background PRE simulation job and trigger rerun."""
+    st.session_state.pre_job_error = None
+    job_id = mgr.submit_simulation(
+        recipe,
+        machine,
+        cfg,
+        initial_film_thickness_um=float(st.session_state.initial_film_um),
+        enable_pre=True,
+        output_pre_video_path=mp4_target,
+    )
+    st.session_state.pre_job_id = job_id
+    st.rerun()
+
+
+def _render_pre_explorer_page() -> None:
+    st.header("PRE & Reproducible Defect Map Explorer")
+    mgr = get_job_manager()
+    recipe: Recipe = st.session_state.recipe
+    machine: MachineConfig = st.session_state.machine_config
+    cfg: SimConfig = st.session_state.sim_config
+
+    with st.expander("PRE & Defect Map Parameters", expanded=True):
+        pc1, pc2, pc3, pc4 = st.columns(4)
+        with pc1:
+            cfg.pre_alpha = float(
+                st.number_input(
+                    "Alpha (Shear)",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=float(cfg.pre_alpha),
+                    format="%.4g",
+                    key="pre_ui_alpha",
+                )
+            )
+            cfg.pre_beta = float(
+                st.number_input(
+                    "Beta (Impact)",
+                    min_value=0.0,
+                    max_value=10.0,
+                    value=float(cfg.pre_beta),
+                    format="%.4g",
+                    key="pre_ui_beta",
+                )
+            )
+        with pc2:
+            cfg.pre_defect_cali = float(
+                st.number_input(
+                    "Defect Map Cali",
+                    min_value=0.01,
+                    max_value=10000.0,
+                    value=float(cfg.pre_defect_cali),
+                    format="%.4g",
+                    key="pre_ui_cali",
+                )
+            )
+            cfg.pre_trans_sensitivity = float(
+                st.number_input(
+                    "Transport Sensitivity",
+                    min_value=0.0,
+                    max_value=1000.0,
+                    value=float(cfg.pre_trans_sensitivity),
+                    format="%.4g",
+                    key="pre_ui_trans",
+                )
+            )
+        with pc3:
+            cfg.pre_redep_coeff = float(
+                st.number_input(
+                    "Re-deposition Coeff (1/s)",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=float(cfg.pre_redep_coeff),
+                    format="%.4g",
+                    key="pre_ui_redep",
+                )
+            )
+        with pc4:
+            cfg.pre_defect_count = int(
+                st.number_input(
+                    "Initial Defect Count",
+                    min_value=10,
+                    max_value=100000,
+                    value=int(cfg.pre_defect_count),
+                    step=500,
+                    key="pre_ui_count",
+                )
+            )
+            cfg.pre_seed = int(
+                st.number_input(
+                    "Fixed Random Seed",
+                    min_value=0,
+                    max_value=2_000_000_000,
+                    value=int(cfg.pre_seed),
+                    step=1,
+                    key="pre_ui_seed",
+                )
+            )
+        st.session_state.sim_config = cfg
+
+    active_id: str | None = st.session_state.pre_job_id
+    active_snap = mgr.get_status(active_id) if active_id is not None else None
+    is_running = active_snap is not None and active_snap.status in (
+        JobStatus.PENDING,
+        JobStatus.RUNNING,
+    )
+
+    c_stream, c_run, c_stat = st.columns([1.2, 1.4, 2.4])
+    with c_stream:
+        stream_mp4 = st.checkbox("Stream PRE MP4", value=True, key="pre_stream_mp4")
+    with c_run:
+        if st.button("Run PRE Simulation", type="primary", disabled=is_running):
+            out_dir: Path = st.session_state.export_dir
+            safe_name = _sanitize_filename(recipe.name)
+            mp4_target = out_dir / f"{safe_name}_pre.mp4" if stream_mp4 else None
+            _submit_pre_job(mgr, recipe, machine, cfg, mp4_target)
+
+    @st.fragment(run_every="1s")
+    def _poll_pre_job() -> None:
+        jid: str | None = st.session_state.pre_job_id
+        if jid is None:
+            return
+        snap = mgr.get_status(jid)
+        if snap.status in (JobStatus.PENDING, JobStatus.RUNNING):
+            st.progress(snap.progress, text=f"PRE Job `{jid}` ({snap.recipe_name}): {snap.status.value}")
+        elif snap.status == JobStatus.COMPLETED:
+            res = mgr.get_result(jid)
+            if res is not None and st.session_state.latest_pre_result is not res:
+                st.session_state.latest_pre_result = res
+                st.session_state.latest_pre_video_path = snap.pre_video_path
+                st.session_state.pre_exported_key = None
+                st.session_state.pre_job_id = None
+                _register_library_result(res)
+                st.rerun()
+        elif snap.status in (JobStatus.FAILED, JobStatus.CANCELLED):
+            st.session_state.pre_job_error = f"PRE job `{jid}` failed: {snap.error}"
+            st.session_state.pre_job_id = None
+            st.rerun()
+
+    with c_stat:
+        _poll_pre_job()
+
+    if st.session_state.pre_job_error:
+        st.error(st.session_state.pre_job_error)
+
+    result: SimulationResult | None = st.session_state.latest_pre_result
+    pre_res = result.module_outputs.get("pre") if result is not None else None
+    if result is None or not isinstance(pre_res, PREResult):
+        st.info("Configure your recipe & PRE parameters and click **Run PRE Simulation**.")
+        return
+
+    dose_stats = compute_uniformity_stats(
+        pre_res.final_cleaning_dose,
+        result.grid,
+        edge_exclusion_mm=cfg.edge_exclusion_mm,
+    )
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Overall PRE (%)", f"{pre_res.overall_pre_pct:.2f}%")
+    k2.metric(
+        "Remaining Defects",
+        f"{pre_res.remaining_defect_count} / {pre_res.initial_defect_count}",
+    )
+    k3.metric("Seed", f"{pre_res.seed}")
+    k4.metric(
+        "Cleaning Dose NU%",
+        "N/A" if np.isnan(dose_stats.nu_pct) else f"{dose_stats.nu_pct:.2f}%",
+    )
+
+    st.subheader("Interactive Time Scrubber & 2D Cleaning Dose / Defect Map")
+    if pre_res.keyframes:
+        max_idx = len(pre_res.keyframes) - 1
+        kf_idx = (
+            st.slider(
+                "PRE Time Scrubber (Keyframe Index)",
+                min_value=0,
+                max_value=max_idx,
+                value=max_idx,
+                key="pre_kf_slider",
+            )
+            if max_idx > 0
+            else 0
+        )
+        kf = pre_res.keyframes[kf_idx]
+        vmax_dose = max(
+            1.0e-6, float(max(np.max(k.cleaning_dose) for k in pre_res.keyframes))
+        )
+        fig_2d = build_pre_defect_map_figure(
+            kf.cleaning_dose,
+            kf.defect_x_mm,
+            kf.defect_y_mm,
+            kf.defect_state,
+            result.grid,
+            title=(
+                f"2D Cleaning Dose & Defect Map — t = {kf.time_s:.2f} s | "
+                f"{kf.rpm:.0f} RPM | PRE {kf.pre_pct:.1f}%"
+            ),
+            vmax_dose=vmax_dose,
+            nozzle_pos_wafer_mm=kf.nozzle_pos_wafer_mm,
+            edge_exclusion_mm=cfg.edge_exclusion_mm,
+        )
+    else:
+        fig_2d = build_pre_defect_map_figure(
+            pre_res.final_cleaning_dose,
+            pre_res.final_defect_x_mm,
+            pre_res.final_defect_y_mm,
+            pre_res.final_defect_state,
+            result.grid,
+            title=f"2D Cleaning Dose & Defect Map — {result.recipe_name}",
+            edge_exclusion_mm=cfg.edge_exclusion_mm,
+        )
+    st.plotly_chart(fig_2d, use_container_width=True)
+
+    p1, p2 = st.columns(2)
+    with p1:
+        st.plotly_chart(
+            build_radial_profile_figure(
+                pre_res.radial_cleaning_dose,
+                title="1D Radial Cleaning Dose Profile",
+                y_label="Cleaning Dose (a.u.)",
+            ),
+            use_container_width=True,
+        )
+    with p2:
+        st.plotly_chart(
+            build_pre_evolution_figure(pre_res),
+            use_container_width=True,
+        )
+
+    st.divider()
+    st.subheader("PRE Exports (CSV / OO PNG / Streaming MP4)")
+    out_dir = st.session_state.export_dir
+    files = _ensure_cached_pre_exports(result, out_dir)
+    safe_res_name = _sanitize_filename(result.recipe_name)
+
+    e1, e2, e3, e4 = st.columns(4)
+    with e1:
+        st.download_button(
+            "Download Dose Radial CSV",
+            data=files["pre_radial_csv"].read_bytes(),
+            file_name=f"{safe_res_name}_pre_radial.csv",
+            mime="text/csv",
+        )
+    with e2:
+        st.download_button(
+            "Download Defect Map CSV",
+            data=files["defect_csv"].read_bytes(),
+            file_name=f"{safe_res_name}_defect_map.csv",
+            mime="text/csv",
+        )
+    with e3:
+        st.download_button(
+            "Download PRE Summary PNG",
+            data=files["pre_png"].read_bytes(),
+            file_name=f"{safe_res_name}_pre_summary.png",
+            mime="image/png",
+        )
+    with e4:
+        vid_path: Path | None = st.session_state.latest_pre_video_path
+        if vid_path is not None and vid_path.exists():
+            st.download_button(
+                "Download PRE MP4",
+                data=vid_path.read_bytes(),
+                file_name=vid_path.name,
+                mime="video/mp4",
+            )
+        elif st.button("Stream PRE MP4 Now", disabled=is_running):
+            mp4_target = out_dir / f"{safe_res_name}_pre.mp4"
+            _submit_pre_job(mgr, recipe, machine, cfg, mp4_target)
+
+    if (
+        st.session_state.latest_pre_video_path is not None
+        and Path(st.session_state.latest_pre_video_path).exists()
+    ):
+        st.video(str(st.session_state.latest_pre_video_path))
+
+
 def _format_pct_delta(val: float) -> str:
     if np.isnan(val):
         return "N/A"
@@ -972,11 +1287,19 @@ def _render_por_comparison_page() -> None:
     cfg: SimConfig = st.session_state.sim_config
 
     with st.expander("Run or Load Recipes into Comparison Library", expanded=True):
-        include_etching = st.checkbox(
-            "Include Coupled Etching Module for runs",
-            value=True,
-            key="cmp_include_etching",
-        )
+        m_col1, m_col2 = st.columns(2)
+        with m_col1:
+            include_etching = st.checkbox(
+                "Include Coupled Etching Module for runs",
+                value=True,
+                key="cmp_include_etching",
+            )
+        with m_col2:
+            include_pre = st.checkbox(
+                "Include Coupled PRE Module for runs",
+                value=False,
+                key="cmp_include_pre",
+            )
         c_cur, c_up = st.columns([1.2, 2.0])
         with c_cur:
             if st.button("Run Current Editor Recipe & Add", type="primary"):
@@ -988,6 +1311,7 @@ def _render_por_comparison_page() -> None:
                     initial_film_thickness_um=float(st.session_state.initial_film_um),
                     record_keyframes=False,
                     enable_etching=include_etching,
+                    enable_pre=include_pre,
                 )
                 st.session_state.comparison_pending_jobs[jid] = recipe.name
                 st.rerun()
@@ -1012,6 +1336,7 @@ def _render_por_comparison_page() -> None:
                             initial_film_thickness_um=float(st.session_state.initial_film_um),
                             record_keyframes=False,
                             enable_etching=include_etching,
+                            enable_pre=include_pre,
                         )
                         st.session_state.comparison_pending_jobs[jid] = bundle.recipe.name
                     except Exception as exc:  # noqa: BLE001
@@ -1238,6 +1563,7 @@ def main() -> None:
             "Recipe & Machine Editor",
             "Film & Spin-Dry Explorer",
             "Etching Amount Explorer",
+            "PRE & Defect Map Explorer",
             "POR Comparison & 2D Diff",
         ],
         index=0,
@@ -1249,6 +1575,8 @@ def main() -> None:
         _render_film_explorer_page()
     elif page == "Etching Amount Explorer":
         _render_etching_explorer_page()
+    elif page == "PRE & Defect Map Explorer":
+        _render_pre_explorer_page()
     else:
         _render_por_comparison_page()
 

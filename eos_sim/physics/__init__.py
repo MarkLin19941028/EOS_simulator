@@ -2,6 +2,7 @@
 
 from eos_sim.physics.etching import EtchingKeyframe, EtchingModule, EtchingResult
 from eos_sim.physics.film_solver import ContinuumFilmSolver, FilmSolverState
+from eos_sim.physics.pre import PREKeyframe, PREModule, PREResult
 from eos_sim.physics.radial import (
     RadialProfile,
     WaferGrid,
@@ -27,6 +28,9 @@ __all__ = [
     "FilmKeyframe",
     "FilmSolverState",
     "MassBalanceSummary",
+    "PREKeyframe",
+    "PREModule",
+    "PREResult",
     "RadialProfile",
     "SimulationResult",
     "TimeSeriesDiagnostics",

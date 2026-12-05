@@ -17,10 +17,12 @@ from eos_sim.core.config import SimConfig
 from eos_sim.core.kinematics import build_kinematics_timeline
 from eos_sim.core.models import MachineConfig, Recipe
 from eos_sim.physics.etching import EtchingModule
+from eos_sim.physics.pre import PREModule
 from eos_sim.physics.runner import CoupledPhysicsModule, FilmKeyframe, SimulationResult, run_simulation
 from eos_sim.reporting.video_stream import (
     StreamingEtchingVideoWriter,
     StreamingFilmVideoWriter,
+    StreamingPREVideoWriter,
 )
 
 
@@ -46,6 +48,7 @@ class JobSnapshot:
     error: str | None = None
     video_path: Path | None = None
     etching_video_path: Path | None = None
+    pre_video_path: Path | None = None
     progress: float = 0.0
 
 
@@ -57,6 +60,7 @@ class _JobEntry:
     future: Future[SimulationResult]
     video_path: Path | None
     etching_video_path: Path | None
+    pre_video_path: Path | None
     progress_path: Path | None
     status: JobStatus = JobStatus.PENDING
     finished_at: float | None = None
@@ -81,6 +85,9 @@ def _run_simulation_worker(
     enable_etching: bool = False,
     output_etching_video_path: str | None = None,
     etching_video_vmax: float | None = None,
+    enable_pre: bool = False,
+    output_pre_video_path: str | None = None,
+    pre_video_vmax: float | None = None,
 ) -> SimulationResult:
     """Top-level picklable worker executed inside ProcessPoolExecutor."""
     total_duration_s = max(
@@ -114,12 +121,32 @@ def _run_simulation_worker(
                 )
             )
 
+        pre_writer: StreamingPREVideoWriter | None = None
+        if output_pre_video_path is not None:
+            pre_writer = stack.enter_context(
+                StreamingPREVideoWriter(
+                    output_pre_video_path,
+                    fps=sim_config.output_fps,
+                    frame_size=video_frame_size,
+                    wafer_radius_mm=machine_config.wafer.radius_mm,
+                    vmax_dose=pre_video_vmax,
+                )
+            )
+
         modules: list[CoupledPhysicsModule] = []
         if enable_etching or etch_writer is not None:
             modules.append(
                 EtchingModule(
                     record_keyframes=record_keyframes,
                     frame_callback=etch_writer.on_frame if etch_writer is not None else None,
+                    frame_callback_fps=sim_config.output_fps,
+                )
+            )
+        if enable_pre or pre_writer is not None:
+            modules.append(
+                PREModule(
+                    record_keyframes=record_keyframes,
+                    frame_callback=pre_writer.on_frame if pre_writer is not None else None,
                     frame_callback_fps=sim_config.output_fps,
                 )
             )
@@ -186,6 +213,9 @@ class BackgroundJobManager:
         enable_etching: bool = False,
         output_etching_video_path: str | Path | None = None,
         etching_video_vmax: float | None = None,
+        enable_pre: bool = False,
+        output_pre_video_path: str | Path | None = None,
+        pre_video_vmax: float | None = None,
     ) -> str:
         """Submit a simulation job to run asynchronously and return its job_id."""
         machine = machine_config if machine_config is not None else MachineConfig.eos()
@@ -193,6 +223,9 @@ class BackgroundJobManager:
         vid_path = Path(output_video_path) if output_video_path is not None else None
         etch_vid_path = (
             Path(output_etching_video_path) if output_etching_video_path is not None else None
+        )
+        pre_vid_path = (
+            Path(output_pre_video_path) if output_pre_video_path is not None else None
         )
         job_id = uuid.uuid4().hex[:12]
         progress_path = self._progress_dir / f"{job_id}.json"
@@ -213,6 +246,9 @@ class BackgroundJobManager:
             enable_etching=enable_etching,
             output_etching_video_path=str(etch_vid_path) if etch_vid_path is not None else None,
             etching_video_vmax=etching_video_vmax,
+            enable_pre=enable_pre,
+            output_pre_video_path=str(pre_vid_path) if pre_vid_path is not None else None,
+            pre_video_vmax=pre_video_vmax,
         )
 
         entry = _JobEntry(
@@ -222,6 +258,7 @@ class BackgroundJobManager:
             future=future,
             video_path=vid_path,
             etching_video_path=etch_vid_path,
+            pre_video_path=pre_vid_path,
             progress_path=progress_path,
         )
         with self._lock:
@@ -272,6 +309,7 @@ class BackgroundJobManager:
             error=entry.error,
             video_path=entry.video_path,
             etching_video_path=entry.etching_video_path,
+            pre_video_path=entry.pre_video_path,
             progress=entry.progress,
         )
 
