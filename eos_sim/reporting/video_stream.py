@@ -11,6 +11,7 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import MachineConfig, Recipe
+from eos_sim.physics.charging import ChargingKeyframe, ChargingModule
 from eos_sim.physics.etching import EtchingKeyframe, EtchingModule
 from eos_sim.physics.pre import PREKeyframe, PREModule
 from eos_sim.physics.runner import CoupledPhysicsModule, FilmKeyframe, SimulationResult, run_simulation
@@ -36,6 +37,16 @@ _PLASMA_STOPS_RGB = np.array(
     ],
     dtype=np.float64,
 )
+_RDBU_STOPS_RGB = np.array(
+    [
+        [33, 102, 172],
+        [103, 169, 207],
+        [247, 247, 247],
+        [239, 138, 98],
+        [178, 24, 43],
+    ],
+    dtype=np.float64,
+)
 
 
 def _build_bgr_lut(stops_rgb: NDArray[np.float64]) -> NDArray[np.uint8]:
@@ -49,6 +60,7 @@ def _build_bgr_lut(stops_rgb: NDArray[np.float64]) -> NDArray[np.uint8]:
 
 _VIRIDIS_BGR_LUT = _build_bgr_lut(_VIRIDIS_STOPS_RGB)
 _PLASMA_BGR_LUT = _build_bgr_lut(_PLASMA_STOPS_RGB)
+_RDBU_BGR_LUT = _build_bgr_lut(_RDBU_STOPS_RGB)
 _BG_COLOR_BGR = (24, 28, 36)
 _DRY_COLOR_BGR = (48, 52, 60)
 
@@ -132,9 +144,12 @@ class _BaseWaferVideoWriter:
         field_2d: NDArray[np.float32],
         vmax: float,
         lut: NDArray[np.uint8],
+        *,
+        vmin: float = 0.0,
     ) -> tuple[NDArray[np.uint8], NDArray[np.bool_]]:
         flipped = np.flipud(field_2d)
-        norm = np.clip(flipped / max(1.0e-9, vmax), 0.0, 1.0)
+        span = max(1.0e-9, vmax - vmin)
+        norm = np.clip((flipped - vmin) / span, 0.0, 1.0)
         indices = (norm * 255.0).astype(np.uint8)
         rgb_small = lut[indices]
         tile = cv2.resize(
@@ -324,6 +339,45 @@ class StreamingPREVideoWriter(_BaseWaferVideoWriter):
         self._finalize_and_write(tile, keyframe.nozzle_pos_wafer_mm, hud)
 
 
+class StreamingChargingVideoWriter(_BaseWaferVideoWriter):
+    """Streams signed KPFM Surface Potential keyframes directly to MP4."""
+
+    def __init__(
+        self,
+        filepath: str | Path,
+        *,
+        fps: float = 30.0,
+        frame_size: tuple[int, int] = (720, 720),
+        wafer_radius_mm: float = 150.0,
+        vmax_abs_v: float | None = None,
+    ) -> None:
+        super().__init__(filepath, fps=fps, frame_size=frame_size, wafer_radius_mm=wafer_radius_mm)
+        self._fixed_vmax = float(vmax_abs_v) if vmax_abs_v is not None else None
+        self._running_vmax = 1.0e-3
+
+    def __enter__(self) -> StreamingChargingVideoWriter:
+        return self
+
+    def on_frame(self, keyframe: ChargingKeyframe) -> None:
+        """Render one ChargingKeyframe into the reusable BGR canvas and write it to disk."""
+        self._canvas[:, :] = _BG_COLOR_BGR
+        if self._fixed_vmax is not None:
+            vmax = max(1.0e-6, self._fixed_vmax)
+        else:
+            self._running_vmax = max(self._running_vmax, keyframe.max_abs_potential_v)
+            vmax = self._running_vmax
+
+        tile, _ = self._render_scalar_tile(
+            keyframe.surface_potential_v, vmax, _RDBU_BGR_LUT, vmin=-vmax
+        )
+
+        hud = (
+            f"t={keyframe.time_s:5.2f}s | {keyframe.rpm:5.0f} RPM | "
+            f"Mean={keyframe.mean_potential_v:+.2g}V | Max|V|={keyframe.max_abs_potential_v:.2g}V"
+        )
+        self._finalize_and_write(tile, keyframe.nozzle_pos_wafer_mm, hud)
+
+
 def export_simulation_video(
     filepath: str | Path,
     recipe: Recipe,
@@ -436,6 +490,47 @@ def export_pre_video(
             machine,
             cfg,
             modules=[pre_mod],
+            initial_film_thickness_um=initial_film_thickness_um,
+            initial_freshness=initial_freshness,
+            record_keyframes=False,
+        )
+
+    return result, out_path
+
+
+def export_charging_video(
+    filepath: str | Path,
+    recipe: Recipe,
+    machine_config: MachineConfig | None = None,
+    sim_config: SimConfig | None = None,
+    *,
+    frame_size: tuple[int, int] = (720, 720),
+    vmax_abs_v: float | None = None,
+    initial_film_thickness_um: float = 0.0,
+    initial_freshness: float = 0.0,
+) -> tuple[SimulationResult, Path]:
+    """Run simulation with ChargingModule while streaming KPFM frames directly to MP4."""
+    machine = machine_config if machine_config is not None else MachineConfig.eos()
+    cfg = sim_config if sim_config is not None else SimConfig()
+    out_path = Path(filepath)
+
+    with StreamingChargingVideoWriter(
+        out_path,
+        fps=cfg.output_fps,
+        frame_size=frame_size,
+        wafer_radius_mm=machine.wafer.radius_mm,
+        vmax_abs_v=vmax_abs_v,
+    ) as writer:
+        chg_mod = ChargingModule(
+            record_keyframes=False,
+            frame_callback=writer.on_frame,
+            frame_callback_fps=cfg.output_fps,
+        )
+        result = run_simulation(
+            recipe,
+            machine,
+            cfg,
+            modules=[chg_mod],
             initial_film_thickness_um=initial_film_thickness_um,
             initial_freshness=initial_freshness,
             record_keyframes=False,

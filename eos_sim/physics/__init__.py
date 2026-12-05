@@ -1,5 +1,6 @@
 """Continuum thin-film physics solvers and simulation runner."""
 
+from eos_sim.physics.charging import ChargingKeyframe, ChargingModule, ChargingResult
 from eos_sim.physics.etching import EtchingKeyframe, EtchingModule, EtchingResult
 from eos_sim.physics.film_solver import ContinuumFilmSolver, FilmSolverState
 from eos_sim.physics.pre import PREKeyframe, PREModule, PREResult
@@ -20,6 +21,9 @@ from eos_sim.physics.runner import (
 )
 
 __all__ = [
+    "ChargingKeyframe",
+    "ChargingModule",
+    "ChargingResult",
     "ContinuumFilmSolver",
     "CoupledPhysicsModule",
     "EtchingKeyframe",

@@ -46,6 +46,13 @@ def _extract_cleaning_dose_field(result: SimulationResult) -> NDArray[np.float64
     return np.asarray(pre_res.final_cleaning_dose, dtype=np.float64)
 
 
+def _extract_surface_potential_field(result: SimulationResult) -> NDArray[np.float64]:
+    chg_res = result.module_outputs.get("charging")
+    if chg_res is None:
+        raise ValueError("SimulationResult does not include 'charging' module output")
+    return np.asarray(chg_res.final_surface_potential_v, dtype=np.float64)
+
+
 _METRIC_ACCESSORS: dict[str, _MetricAccessor] = {
     "film_thickness_um": _MetricAccessor(
         spec=MetricSpec(key="film_thickness_um", label="Liquid Film Thickness", unit="um"),
@@ -76,6 +83,11 @@ _METRIC_ACCESSORS: dict[str, _MetricAccessor] = {
         spec=MetricSpec(key="cleaning_dose", label="Cleaning Dose", unit="a.u."),
         extractor=_extract_cleaning_dose_field,
         is_available=lambda r: "pre" in r.module_outputs,
+    ),
+    "surface_potential_v": _MetricAccessor(
+        spec=MetricSpec(key="surface_potential_v", label="Surface Potential (KPFM)", unit="V"),
+        extractor=_extract_surface_potential_field,
+        is_available=lambda r: "charging" in r.module_outputs,
     ),
 }
 

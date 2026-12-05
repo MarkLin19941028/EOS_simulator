@@ -16,10 +16,12 @@ import uuid
 from eos_sim.core.config import SimConfig
 from eos_sim.core.kinematics import build_kinematics_timeline
 from eos_sim.core.models import MachineConfig, Recipe
+from eos_sim.physics.charging import ChargingModule
 from eos_sim.physics.etching import EtchingModule
 from eos_sim.physics.pre import PREModule
 from eos_sim.physics.runner import CoupledPhysicsModule, FilmKeyframe, SimulationResult, run_simulation
 from eos_sim.reporting.video_stream import (
+    StreamingChargingVideoWriter,
     StreamingEtchingVideoWriter,
     StreamingFilmVideoWriter,
     StreamingPREVideoWriter,
@@ -49,6 +51,7 @@ class JobSnapshot:
     video_path: Path | None = None
     etching_video_path: Path | None = None
     pre_video_path: Path | None = None
+    charging_video_path: Path | None = None
     progress: float = 0.0
 
 
@@ -61,6 +64,7 @@ class _JobEntry:
     video_path: Path | None
     etching_video_path: Path | None
     pre_video_path: Path | None
+    charging_video_path: Path | None
     progress_path: Path | None
     status: JobStatus = JobStatus.PENDING
     finished_at: float | None = None
@@ -88,6 +92,9 @@ def _run_simulation_worker(
     enable_pre: bool = False,
     output_pre_video_path: str | None = None,
     pre_video_vmax: float | None = None,
+    enable_charging: bool = False,
+    output_charging_video_path: str | None = None,
+    charging_video_vmax_v: float | None = None,
 ) -> SimulationResult:
     """Top-level picklable worker executed inside ProcessPoolExecutor."""
     total_duration_s = max(
@@ -133,6 +140,18 @@ def _run_simulation_worker(
                 )
             )
 
+        charging_writer: StreamingChargingVideoWriter | None = None
+        if output_charging_video_path is not None:
+            charging_writer = stack.enter_context(
+                StreamingChargingVideoWriter(
+                    output_charging_video_path,
+                    fps=sim_config.output_fps,
+                    frame_size=video_frame_size,
+                    wafer_radius_mm=machine_config.wafer.radius_mm,
+                    vmax_abs_v=charging_video_vmax_v,
+                )
+            )
+
         modules: list[CoupledPhysicsModule] = []
         if enable_etching or etch_writer is not None:
             modules.append(
@@ -147,6 +166,14 @@ def _run_simulation_worker(
                 PREModule(
                     record_keyframes=record_keyframes,
                     frame_callback=pre_writer.on_frame if pre_writer is not None else None,
+                    frame_callback_fps=sim_config.output_fps,
+                )
+            )
+        if enable_charging or charging_writer is not None:
+            modules.append(
+                ChargingModule(
+                    record_keyframes=record_keyframes,
+                    frame_callback=charging_writer.on_frame if charging_writer is not None else None,
                     frame_callback_fps=sim_config.output_fps,
                 )
             )
@@ -216,6 +243,9 @@ class BackgroundJobManager:
         enable_pre: bool = False,
         output_pre_video_path: str | Path | None = None,
         pre_video_vmax: float | None = None,
+        enable_charging: bool = False,
+        output_charging_video_path: str | Path | None = None,
+        charging_video_vmax_v: float | None = None,
     ) -> str:
         """Submit a simulation job to run asynchronously and return its job_id."""
         machine = machine_config if machine_config is not None else MachineConfig.eos()
@@ -226,6 +256,9 @@ class BackgroundJobManager:
         )
         pre_vid_path = (
             Path(output_pre_video_path) if output_pre_video_path is not None else None
+        )
+        chg_vid_path = (
+            Path(output_charging_video_path) if output_charging_video_path is not None else None
         )
         job_id = uuid.uuid4().hex[:12]
         progress_path = self._progress_dir / f"{job_id}.json"
@@ -249,6 +282,9 @@ class BackgroundJobManager:
             enable_pre=enable_pre,
             output_pre_video_path=str(pre_vid_path) if pre_vid_path is not None else None,
             pre_video_vmax=pre_video_vmax,
+            enable_charging=enable_charging,
+            output_charging_video_path=str(chg_vid_path) if chg_vid_path is not None else None,
+            charging_video_vmax_v=charging_video_vmax_v,
         )
 
         entry = _JobEntry(
@@ -259,6 +295,7 @@ class BackgroundJobManager:
             video_path=vid_path,
             etching_video_path=etch_vid_path,
             pre_video_path=pre_vid_path,
+            charging_video_path=chg_vid_path,
             progress_path=progress_path,
         )
         with self._lock:
@@ -310,6 +347,7 @@ class BackgroundJobManager:
             video_path=entry.video_path,
             etching_video_path=entry.etching_video_path,
             pre_video_path=entry.pre_video_path,
+            charging_video_path=entry.charging_video_path,
             progress=entry.progress,
         )
 

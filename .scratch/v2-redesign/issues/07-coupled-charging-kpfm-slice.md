@@ -4,8 +4,8 @@
 
 **Blocked by:** 02: 2D Continuum Thin-Film and Spin-Dry Solver, 03: Streamlit Recipe Editor and Interactive Film / Spin-Dry Explorer
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 徹底統一 SI 單位與液膜沉積時間比例，改變模擬 `dt` 或網格解析度時 Surface Potential 收斂一致且無數值震盪（建議以 `/tdd` 先鎖定不變量測試）
-- [ ] 支援依 Process 切換流體導電率與相對介電常數（例如化學液 → DIW → IPA），反映不同步驟對電荷中和與累積的差異
-- [ ] Streamlit 介面可呈現 Surface Potential（V）2D 熱圖、1D 徑向剖面、串流演化影片與 POR 相對比較結果
+- [x] 徹底統一 SI 單位與液膜沉積時間比例，改變模擬 `dt` 或網格解析度時 Surface Potential 收斂一致且無數值震盪（建議以 `/tdd` 先鎖定不變量測試）
+- [x] 支援依 Process 切換流體導電率與相對介電常數（例如化學液 → DIW → IPA），反映不同步驟對電荷中和與累積的差異
+- [x] Streamlit 介面可呈現 Surface Potential（V）2D 熱圖、1D 徑向剖面、串流演化影片與 POR 相對比較結果

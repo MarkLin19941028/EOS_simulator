@@ -10,11 +10,14 @@ import pytest
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import FluidProperties, MachineConfig, Process, Recipe, SpinParams, Step
+from eos_sim.physics.charging import ChargingModule, ChargingResult
 from eos_sim.physics.etching import EtchingModule, EtchingResult
 from eos_sim.physics.pre import PREModule, PREResult
 from eos_sim.physics.runner import SimulationResult, run_simulation
 from eos_sim.reporting.comparison import compare_simulation_results
 from eos_sim.ui.plots import (
+    build_charging_evolution_figure,
+    build_charging_heatmap_figure,
     build_diff_map_2d_figure,
     build_etching_evolution_figure,
     build_etching_heatmap_figure,
@@ -339,4 +342,76 @@ class TestPlotlyFigures:
         metric_sb = next(sb for sb in at.selectbox if sb.label == "Comparison Metric")
         assert "Cleaning Dose (a.u.)" in metric_sb.options
         metric_sb.set_value("Cleaning Dose (a.u.)").run()
+        assert not at.exception
+
+    def test_charging_figures_and_streamlit_explorer_and_comparison(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=10.0, edge_exclusion_mm=3.0)
+        por_recipe = Recipe(
+            name="POR_Chg_UI",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=600.0),
+                    steps=[Step(pos=-40.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        cand_recipe = Recipe(
+            name="Cand_Chg_UI",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=1400.0),
+                    steps=[Step(pos=-40.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        por_res = run_simulation(por_recipe, MachineConfig.eos(), cfg, modules=[ChargingModule()])
+        cand_res = run_simulation(cand_recipe, MachineConfig.eos(), cfg, modules=[ChargingModule()])
+        chg_res: ChargingResult = por_res.module_outputs["charging"]
+
+        hm_fig = build_charging_heatmap_figure(
+            chg_res.final_surface_potential_v,
+            por_res.grid,
+            edge_exclusion_mm=cfg.edge_exclusion_mm,
+        )
+        assert isinstance(hm_fig, go.Figure)
+        assert isinstance(hm_fig.data[0], go.Heatmap)
+        assert any("Edge Exclusion" in (t.name or "") for t in hm_fig.data)
+
+        ev_fig = build_charging_evolution_figure(chg_res)
+        assert isinstance(ev_fig, go.Figure)
+        assert len(ev_fig.data) == 2
+
+        at = AppTest.from_file(str(UI_APP_PATH), default_timeout=30.0)
+        at.run()
+        assert not at.exception
+
+        at.session_state["latest_charging_result"] = por_res
+        at.sidebar.radio[0].set_value("Charging (KPFM) Explorer").run()
+        assert not at.exception
+        assert len(at.header) >= 1 and "Charging (KPFM" in at.header[0].value
+        assert len(at.metric) >= 4
+        assert len(at.slider) >= 1
+
+        at.session_state["simulation_library"] = {
+            por_res.recipe_name: por_res,
+            cand_res.recipe_name: cand_res,
+        }
+        at.session_state["por_recipe_name"] = por_res.recipe_name
+        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff").run()
+        assert not at.exception
+        metric_sb = next(sb for sb in at.selectbox if sb.label == "Comparison Metric")
+        assert "Surface Potential (KPFM) (V)" in metric_sb.options
+        metric_sb.set_value("Surface Potential (KPFM) (V)").run()
         assert not at.exception

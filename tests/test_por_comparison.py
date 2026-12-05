@@ -14,6 +14,7 @@ import pytest
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import FluidProperties, MachineConfig, Process, Recipe, SpinParams, Step
 from eos_sim.core.units import m_to_mm
+from eos_sim.physics.charging import ChargingModule
 from eos_sim.physics.etching import EtchingModule
 from eos_sim.physics.pre import PREModule
 from eos_sim.physics.radial import build_wafer_grid, compute_radial_profile
@@ -221,9 +222,11 @@ class TestSimulationComparisonAndExports:
             "velocity_mag_m_s",
             "etching_amount",
             "cleaning_dose",
+            "surface_potential_v",
         }
         assert "etching_amount" not in available_metrics_for_results([res_por, res_hi])
         assert "cleaning_dose" not in available_metrics_for_results([res_por, res_hi])
+        assert "surface_potential_v" not in available_metrics_for_results([res_por, res_hi])
         with pytest.raises(ValueError, match="etching"):
             extract_result_field(res_por, "etching_amount")
         field, spec = extract_result_field(res_por, "film_thickness_um")
@@ -351,6 +354,42 @@ class TestSimulationComparisonAndExports:
         cand = report.get_candidate("Cand_PRE_Hi")
         assert cand.mean_ratio_to_por > 1.0
         assert cand.mean_delta_pct > 0.0
+
+    def test_compare_charging_surface_potential_results(self) -> None:
+        def _make_recipe(name: str, rpm: float) -> Recipe:
+            return Recipe(
+                name=name,
+                spin_dir="ccw",
+                processes=[
+                    Process(
+                        arm_id=1,
+                        flow_rate_ml_min=1500.0,
+                        total_duration_s=0.4,
+                        spin_params=SpinParams(mode="Simple", rpm=rpm),
+                        steps=[Step(pos=-30.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                        fluid=FluidProperties.diw(),
+                    )
+                ],
+            )
+
+        cfg = SimConfig(grid_resolution=40, output_fps=10.0, keyframe_fps=5.0, edge_exclusion_mm=3.0)
+        res_por = run_simulation(
+            _make_recipe("POR_Chg", 500.0), MachineConfig.eos(), cfg, modules=[ChargingModule()]
+        )
+        res_hi = run_simulation(
+            _make_recipe("Cand_Chg_Hi", 1500.0), MachineConfig.eos(), cfg, modules=[ChargingModule()]
+        )
+        assert "surface_potential_v" in available_metrics_for_results([res_por, res_hi])
+
+        report = compare_simulation_results(
+            [res_por, res_hi],
+            por_name="POR_Chg",
+            metric_key="surface_potential_v",
+            edge_exclusion_mm=3.0,
+            interval_mm=5.0,
+        )
+        cand = report.get_candidate("Cand_Chg_Hi")
+        assert abs(cand.stats.mean) > abs(report.por_stats.mean)
 
     def test_comparison_module_imports_zero_gui_frameworks(self) -> None:
         code = (

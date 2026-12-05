@@ -15,6 +15,7 @@ from eos_sim.reporting.comparison import (
     validate_grid_alignment,
 )
 from eos_sim.reporting.export import (
+    export_charging_radial_csv,
     export_comparison_radial_csv,
     export_comparison_summary_csv,
     export_defect_map_csv,
@@ -22,15 +23,18 @@ from eos_sim.reporting.export import (
     export_pre_radial_csv,
     export_radial_profile_csv,
     export_time_series_csv,
+    render_charging_summary_png,
     render_etching_summary_png,
     render_film_summary_png,
     render_pre_summary_png,
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobSnapshot, JobStatus
 from eos_sim.reporting.video_stream import (
+    StreamingChargingVideoWriter,
     StreamingEtchingVideoWriter,
     StreamingFilmVideoWriter,
     StreamingPREVideoWriter,
+    export_charging_video,
     export_etching_video,
     export_pre_video,
     export_simulation_video,
@@ -47,6 +51,7 @@ __all__ = [
     "MetricSpec",
     "PORComparisonReport",
     "SUPPORTED_METRICS",
+    "StreamingChargingVideoWriter",
     "StreamingEtchingVideoWriter",
     "StreamingFilmVideoWriter",
     "StreamingPREVideoWriter",
@@ -55,6 +60,8 @@ __all__ = [
     "compare_fields_against_por",
     "compare_simulation_results",
     "compute_uniformity_stats",
+    "export_charging_radial_csv",
+    "export_charging_video",
     "export_comparison_radial_csv",
     "export_comparison_summary_csv",
     "export_defect_map_csv",
@@ -66,6 +73,7 @@ __all__ = [
     "export_simulation_video",
     "export_time_series_csv",
     "extract_result_field",
+    "render_charging_summary_png",
     "render_etching_summary_png",
     "render_film_summary_png",
     "render_pre_summary_png",

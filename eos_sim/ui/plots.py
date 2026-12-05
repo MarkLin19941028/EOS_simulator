@@ -8,6 +8,7 @@ import numpy as np
 import plotly.graph_objects as go  # type: ignore[import-untyped]
 
 from eos_sim.core.units import m_to_mm
+from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.pre import PREResult
 from eos_sim.physics.radial import RadialProfile, WaferGrid
@@ -135,6 +136,7 @@ def build_radial_profile_figure(
     *,
     title: str = "1D Radial Film Thickness Profile",
     y_label: str = "Film Thickness (um)",
+    clamp_lower_zero: bool = True,
 ) -> go.Figure:
     """Build an interactive 1D radial profile plot with +/- 1 sigma shaded band."""
     valid = ~np.isnan(profile.mean)
@@ -142,7 +144,7 @@ def build_radial_profile_figure(
     mean_v = profile.mean[valid]
     std_v = profile.std[valid]
     upper = mean_v + std_v
-    lower = np.maximum(0.0, mean_v - std_v)
+    lower = np.maximum(0.0, mean_v - std_v) if clamp_lower_zero else (mean_v - std_v)
 
     fig = go.Figure()
     fig.add_trace(
@@ -624,5 +626,84 @@ def build_pre_evolution_figure(pre_result: PREResult) -> go.Figure:
         yaxis={"title": "PRE (%)", "range": [-2.0, 105.0]},
         height=380,
         margin={"l": 50, "r": 25, "t": 45, "b": 45},
+    )
+    return fig
+
+
+def build_charging_heatmap_figure(
+    potential_v_2d: np.ndarray,
+    grid: WaferGrid,
+    *,
+    title: str = "2D Surface Potential (KPFM)",
+    vmax_abs_v: float | None = None,
+    nozzle_pos_wafer_mm: tuple[float, float] | None = None,
+    edge_exclusion_mm: float = 0.0,
+) -> go.Figure:
+    """Build an interactive diverging 2D KPFM Surface Potential heatmap centered at 0 V."""
+    arr = np.asarray(potential_v_2d, dtype=np.float64)
+    z_masked = np.where(grid.wafer_mask, arr, np.nan)
+    if vmax_abs_v is not None:
+        bound = max(1.0e-6, abs(float(vmax_abs_v)))
+    else:
+        finite = z_masked[np.isfinite(z_masked)]
+        raw_max = float(np.max(np.abs(finite))) if finite.size > 0 else 0.0
+        bound = raw_max if raw_max > 0.0 else 1.0
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Heatmap(
+            x=grid.x_1d_mm,
+            y=grid.y_1d_mm,
+            z=z_masked,
+            colorscale="RdBu_r",
+            zmid=0.0,
+            zmin=-bound,
+            zmax=bound,
+            colorbar={"title": "Potential (V)"},
+            hovertemplate="x: %{x:.1f} mm<br>y: %{y:.1f} mm<br>V: %{z:+.3g} V<extra></extra>",
+            name="Surface Potential (V)",
+        )
+    )
+    _add_wafer_overlays_and_layout(
+        fig,
+        grid,
+        title=title,
+        nozzle_pos_wafer_mm=nozzle_pos_wafer_mm,
+        edge_exclusion_mm=edge_exclusion_mm,
+    )
+    return fig
+
+
+def build_charging_evolution_figure(charging_result: ChargingResult) -> go.Figure:
+    """Build an interactive time-series plot of Mean and Max |V| Surface Potential."""
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=charging_result.time_s,
+            y=charging_result.mean_potential_history_v,
+            mode="lines",
+            line={"color": "#1d4ed8", "width": 2.5},
+            name="Mean Potential (V)",
+            hovertemplate="t: %{x:.2f} s<br>Mean: %{y:+.3g} V<extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=charging_result.time_s,
+            y=charging_result.max_abs_potential_history_v,
+            mode="lines",
+            line={"color": "#dc2626", "width": 2.0, "dash": "dash"},
+            name="Max |Potential| (V)",
+            hovertemplate="t: %{x:.2f} s<br>Max |V|: %{y:.3g} V<extra></extra>",
+        )
+    )
+    fig.add_hline(y=0.0, line_dash="dot", line_color="#6b7280", line_width=1.0)
+    fig.update_layout(
+        title="Surface Potential (KPFM) Evolution",
+        xaxis_title="Time (s)",
+        yaxis_title="Surface Potential (V)",
+        height=380,
+        margin={"l": 50, "r": 25, "t": 45, "b": 45},
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0.0},
     )
     return fig

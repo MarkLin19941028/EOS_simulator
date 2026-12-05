@@ -29,6 +29,7 @@ from eos_sim.core.recipe_io import (
     parse_legacy_recipe_text,
     save_recipe_json,
 )
+from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.pre import PREResult
 from eos_sim.physics.runner import SimulationResult
@@ -40,6 +41,7 @@ from eos_sim.reporting.comparison import (
     validate_grid_alignment,
 )
 from eos_sim.reporting.export import (
+    export_charging_radial_csv,
     export_comparison_radial_csv,
     export_comparison_summary_csv,
     export_defect_map_csv,
@@ -47,12 +49,15 @@ from eos_sim.reporting.export import (
     export_pre_radial_csv,
     export_radial_profile_csv,
     export_time_series_csv,
+    render_charging_summary_png,
     render_etching_summary_png,
     render_film_summary_png,
     render_pre_summary_png,
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobStatus
 from eos_sim.ui.plots import (
+    build_charging_evolution_figure,
+    build_charging_heatmap_figure,
     build_diff_map_2d_figure,
     build_etching_evolution_figure,
     build_etching_heatmap_figure,
@@ -156,6 +161,18 @@ def _init_session_state() -> None:
         st.session_state.pre_exported_key = None
     if "pre_exported_files" not in st.session_state:
         st.session_state.pre_exported_files = {}
+    if "charging_job_id" not in st.session_state:
+        st.session_state.charging_job_id = None
+    if "charging_job_error" not in st.session_state:
+        st.session_state.charging_job_error = None
+    if "latest_charging_result" not in st.session_state:
+        st.session_state.latest_charging_result = None
+    if "latest_charging_video_path" not in st.session_state:
+        st.session_state.latest_charging_video_path = None
+    if "charging_exported_key" not in st.session_state:
+        st.session_state.charging_exported_key = None
+    if "charging_exported_files" not in st.session_state:
+        st.session_state.charging_exported_files = {}
 
 
 def _register_library_result(res: SimulationResult) -> str:
@@ -1273,6 +1290,275 @@ def _render_pre_explorer_page() -> None:
         st.video(str(st.session_state.latest_pre_video_path))
 
 
+def _ensure_cached_charging_exports(result: SimulationResult, out_dir: Path) -> dict[str, Path]:
+    """Generate Charging CSV and OO PNG artifacts once per SimulationResult."""
+    res_key = id(result)
+    if st.session_state.charging_exported_key == res_key and st.session_state.charging_exported_files:
+        return dict(st.session_state.charging_exported_files)
+    files = {
+        "chg_csv": export_charging_radial_csv(out_dir / "charging_radial.csv", result),
+        "chg_png": render_charging_summary_png(out_dir / "charging_summary.png", result),
+    }
+    st.session_state.charging_exported_key = res_key
+    st.session_state.charging_exported_files = files
+    return files
+
+
+def _submit_charging_job(
+    mgr: BackgroundJobManager,
+    recipe: Recipe,
+    machine: MachineConfig,
+    cfg: SimConfig,
+    mp4_target: Path | None,
+) -> None:
+    """Submit a background Charging (KPFM) simulation job and trigger rerun."""
+    st.session_state.charging_job_error = None
+    job_id = mgr.submit_simulation(
+        recipe,
+        machine,
+        cfg,
+        initial_film_thickness_um=float(st.session_state.initial_film_um),
+        enable_charging=True,
+        output_charging_video_path=mp4_target,
+    )
+    st.session_state.charging_job_id = job_id
+    st.rerun()
+
+
+def _render_charging_explorer_page() -> None:
+    st.header("Charging (KPFM Surface Potential) Explorer")
+    mgr = get_job_manager()
+    recipe: Recipe = st.session_state.recipe
+    machine: MachineConfig = st.session_state.machine_config
+    cfg: SimConfig = st.session_state.sim_config
+
+    with st.expander("Charging (KPFM) SI Parameters", expanded=True):
+        cc1, cc2, cc3 = st.columns(3)
+        with cc1:
+            cfg.charging_efficiency = float(
+                st.number_input(
+                    "Charging Efficiency (C/(m^3*Pa))",
+                    min_value=-1.0,
+                    max_value=1.0,
+                    value=float(cfg.charging_efficiency),
+                    format="%.3e",
+                    key="chg_ui_eff",
+                )
+            )
+            cfg.charging_rpm_factor = float(
+                st.number_input(
+                    "RPM Scaling Factor",
+                    min_value=0.0,
+                    max_value=50.0,
+                    value=float(cfg.charging_rpm_factor),
+                    format="%.4g",
+                    key="chg_ui_rpm_fac",
+                )
+            )
+        with cc2:
+            cfg.surface_diffusion_coeff = float(
+                st.number_input(
+                    "Surface Diffusion Coeff",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=float(cfg.surface_diffusion_coeff),
+                    format="%.4g",
+                    key="chg_ui_diff",
+                )
+            )
+            cfg.charging_base_spin_decay_per_s = float(
+                st.number_input(
+                    "Liquid Spin Decay (1/s)",
+                    min_value=1.0e-3,
+                    max_value=10.0,
+                    value=float(cfg.charging_base_spin_decay_per_s),
+                    format="%.4g",
+                    key="chg_ui_spin_dec",
+                )
+            )
+        with cc3:
+            cfg.kpfm_capacitance = float(
+                st.number_input(
+                    "KPFM Equiv. Capacitance (F/m^2)",
+                    min_value=1.0e-12,
+                    max_value=1.0e-8,
+                    value=float(cfg.kpfm_capacitance),
+                    format="%.3e",
+                    key="chg_ui_cap",
+                )
+            )
+            cfg.charging_spray_radius_mm = float(
+                st.number_input(
+                    "Spray Impact Radius (mm)",
+                    min_value=0.5,
+                    max_value=10.0,
+                    value=float(cfg.charging_spray_radius_mm),
+                    format="%.3g",
+                    key="chg_ui_spray_r",
+                )
+            )
+        st.session_state.sim_config = cfg
+
+    active_id: str | None = st.session_state.charging_job_id
+    active_snap = mgr.get_status(active_id) if active_id is not None else None
+    is_running = active_snap is not None and active_snap.status in (
+        JobStatus.PENDING,
+        JobStatus.RUNNING,
+    )
+
+    c_stream, c_run, c_stat = st.columns([1.2, 1.4, 2.4])
+    with c_stream:
+        stream_mp4 = st.checkbox("Stream Charging MP4", value=True, key="chg_stream_mp4")
+    with c_run:
+        if st.button("Run Charging Simulation", type="primary", disabled=is_running):
+            out_dir: Path = st.session_state.export_dir
+            safe_name = _sanitize_filename(recipe.name)
+            mp4_target = out_dir / f"{safe_name}_charging.mp4" if stream_mp4 else None
+            _submit_charging_job(mgr, recipe, machine, cfg, mp4_target)
+
+    @st.fragment(run_every="1s")
+    def _poll_charging_job() -> None:
+        jid: str | None = st.session_state.charging_job_id
+        if jid is None:
+            return
+        snap = mgr.get_status(jid)
+        if snap.status in (JobStatus.PENDING, JobStatus.RUNNING):
+            st.progress(
+                snap.progress, text=f"Charging Job `{jid}` ({snap.recipe_name}): {snap.status.value}"
+            )
+        elif snap.status == JobStatus.COMPLETED:
+            res = mgr.get_result(jid)
+            if res is not None and st.session_state.latest_charging_result is not res:
+                st.session_state.latest_charging_result = res
+                st.session_state.latest_charging_video_path = snap.charging_video_path
+                st.session_state.charging_exported_key = None
+                st.session_state.charging_job_id = None
+                _register_library_result(res)
+                st.rerun()
+        elif snap.status in (JobStatus.FAILED, JobStatus.CANCELLED):
+            st.session_state.charging_job_error = f"Charging job `{jid}` failed: {snap.error}"
+            st.session_state.charging_job_id = None
+            st.rerun()
+
+    with c_stat:
+        _poll_charging_job()
+
+    if st.session_state.charging_job_error:
+        st.error(st.session_state.charging_job_error)
+
+    result: SimulationResult | None = st.session_state.latest_charging_result
+    chg_res = result.module_outputs.get("charging") if result is not None else None
+    if result is None or not isinstance(chg_res, ChargingResult):
+        st.info("Configure your recipe & Charging parameters and click **Run Charging Simulation**.")
+        return
+
+    stats = compute_uniformity_stats(
+        chg_res.final_surface_potential_v,
+        result.grid,
+        edge_exclusion_mm=cfg.edge_exclusion_mm,
+    )
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Mean Potential (Valid)", f"{stats.mean:+.3g} V")
+    k2.metric("Min Potential (Valid)", f"{stats.min_val:+.3g} V")
+    k3.metric("Max Potential (Valid)", f"{stats.max_val:+.3g} V")
+    k4.metric("Max |Potential|", f"{chg_res.max_abs_potential_v:.3g} V")
+
+    st.subheader("Interactive Time Scrubber & 2D Surface Potential (KPFM)")
+    if chg_res.keyframes:
+        max_idx = len(chg_res.keyframes) - 1
+        kf_idx = (
+            st.slider(
+                "Charging Time Scrubber (Keyframe Index)",
+                min_value=0,
+                max_value=max_idx,
+                value=max_idx,
+                key="chg_kf_slider",
+            )
+            if max_idx > 0
+            else 0
+        )
+        kf = chg_res.keyframes[kf_idx]
+        vmax_global = max(
+            1.0e-3, float(max(k.max_abs_potential_v for k in chg_res.keyframes))
+        )
+        fig_2d = build_charging_heatmap_figure(
+            kf.surface_potential_v,
+            result.grid,
+            title=(
+                f"2D Surface Potential (KPFM) — t = {kf.time_s:.2f} s | "
+                f"{kf.rpm:.0f} RPM | Mean {kf.mean_potential_v:+.3g} V"
+            ),
+            vmax_abs_v=vmax_global,
+            nozzle_pos_wafer_mm=kf.nozzle_pos_wafer_mm,
+            edge_exclusion_mm=cfg.edge_exclusion_mm,
+        )
+    else:
+        fig_2d = build_charging_heatmap_figure(
+            chg_res.final_surface_potential_v,
+            result.grid,
+            title=f"2D Surface Potential (KPFM) — {result.recipe_name}",
+            edge_exclusion_mm=cfg.edge_exclusion_mm,
+        )
+    st.plotly_chart(fig_2d, use_container_width=True)
+
+    p1, p2 = st.columns(2)
+    with p1:
+        st.plotly_chart(
+            build_radial_profile_figure(
+                chg_res.radial_surface_potential_v,
+                title="1D Radial Surface Potential Profile",
+                y_label="Surface Potential (V)",
+                clamp_lower_zero=False,
+            ),
+            use_container_width=True,
+        )
+    with p2:
+        st.plotly_chart(
+            build_charging_evolution_figure(chg_res),
+            use_container_width=True,
+        )
+
+    st.divider()
+    st.subheader("Charging Exports (CSV / OO PNG / Streaming MP4)")
+    out_dir = st.session_state.export_dir
+    files = _ensure_cached_charging_exports(result, out_dir)
+    safe_res_name = _sanitize_filename(result.recipe_name)
+
+    e1, e2, e3 = st.columns(3)
+    with e1:
+        st.download_button(
+            "Download Charging Radial CSV",
+            data=files["chg_csv"].read_bytes(),
+            file_name=f"{safe_res_name}_charging_radial.csv",
+            mime="text/csv",
+        )
+    with e2:
+        st.download_button(
+            "Download Charging Summary PNG",
+            data=files["chg_png"].read_bytes(),
+            file_name=f"{safe_res_name}_charging_summary.png",
+            mime="image/png",
+        )
+    with e3:
+        vid_path: Path | None = st.session_state.latest_charging_video_path
+        if vid_path is not None and vid_path.exists():
+            st.download_button(
+                "Download Charging MP4",
+                data=vid_path.read_bytes(),
+                file_name=vid_path.name,
+                mime="video/mp4",
+            )
+        elif st.button("Stream Charging MP4 Now", disabled=is_running):
+            mp4_target = out_dir / f"{safe_res_name}_charging.mp4"
+            _submit_charging_job(mgr, recipe, machine, cfg, mp4_target)
+
+    if (
+        st.session_state.latest_charging_video_path is not None
+        and Path(st.session_state.latest_charging_video_path).exists()
+    ):
+        st.video(str(st.session_state.latest_charging_video_path))
+
+
 def _format_pct_delta(val: float) -> str:
     if np.isnan(val):
         return "N/A"
@@ -1287,7 +1573,7 @@ def _render_por_comparison_page() -> None:
     cfg: SimConfig = st.session_state.sim_config
 
     with st.expander("Run or Load Recipes into Comparison Library", expanded=True):
-        m_col1, m_col2 = st.columns(2)
+        m_col1, m_col2, m_col3 = st.columns(3)
         with m_col1:
             include_etching = st.checkbox(
                 "Include Coupled Etching Module for runs",
@@ -1299,6 +1585,12 @@ def _render_por_comparison_page() -> None:
                 "Include Coupled PRE Module for runs",
                 value=False,
                 key="cmp_include_pre",
+            )
+        with m_col3:
+            include_charging = st.checkbox(
+                "Include Coupled Charging (KPFM) Module",
+                value=False,
+                key="cmp_include_charging",
             )
         c_cur, c_up = st.columns([1.2, 2.0])
         with c_cur:
@@ -1312,6 +1604,7 @@ def _render_por_comparison_page() -> None:
                     record_keyframes=False,
                     enable_etching=include_etching,
                     enable_pre=include_pre,
+                    enable_charging=include_charging,
                 )
                 st.session_state.comparison_pending_jobs[jid] = recipe.name
                 st.rerun()
@@ -1337,6 +1630,7 @@ def _render_por_comparison_page() -> None:
                             record_keyframes=False,
                             enable_etching=include_etching,
                             enable_pre=include_pre,
+                            enable_charging=include_charging,
                         )
                         st.session_state.comparison_pending_jobs[jid] = bundle.recipe.name
                     except Exception as exc:  # noqa: BLE001
@@ -1585,6 +1879,7 @@ def main() -> None:
             "Film & Spin-Dry Explorer",
             "Etching Amount Explorer",
             "PRE & Defect Map Explorer",
+            "Charging (KPFM) Explorer",
             "POR Comparison & 2D Diff",
         ],
         index=0,
@@ -1598,6 +1893,8 @@ def main() -> None:
         _render_etching_explorer_page()
     elif page == "PRE & Defect Map Explorer":
         _render_pre_explorer_page()
+    elif page == "Charging (KPFM) Explorer":
+        _render_charging_explorer_page()
     else:
         _render_por_comparison_page()
 

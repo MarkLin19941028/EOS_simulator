@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from eos_sim.core.units import m_to_mm
+from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.pre import PREResult
 from eos_sim.physics.runner import SimulationResult
@@ -491,6 +492,122 @@ def render_pre_summary_png(
     ax4.set_ylabel("Y (mm)")
     if np.any(att) or np.any(susp):
         ax4.legend(loc="upper right", fontsize=8)
+
+    fig.tight_layout()
+    canvas.print_png(str(path))
+    return path
+
+
+def _require_charging_result(result: SimulationResult) -> ChargingResult:
+    chg_res = result.module_outputs.get("charging")
+    if not isinstance(chg_res, ChargingResult):
+        raise ValueError("SimulationResult does not contain a ChargingResult under 'charging'")
+    return chg_res
+
+
+def export_charging_radial_csv(filepath: str | Path, result: SimulationResult) -> Path:
+    """Write radially binned KPFM Surface Potential statistics to CSV."""
+    chg_res = _require_charging_result(result)
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    prof = chg_res.radial_surface_potential_v
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "radius_mm",
+                "surface_potential_mean_v",
+                "surface_potential_std_v",
+                "surface_potential_min_v",
+                "surface_potential_max_v",
+                "cell_count",
+            ]
+        )
+        for idx, r_mm in enumerate(prof.r_centers_mm):
+            writer.writerow(
+                [
+                    f"{float(r_mm):.4f}",
+                    f"{float(prof.mean[idx]):.6g}",
+                    f"{float(prof.std[idx]):.6g}",
+                    f"{float(prof.min[idx]):.6g}",
+                    f"{float(prof.max[idx]):.6g}",
+                    int(prof.counts[idx]),
+                ]
+            )
+    return path
+
+
+def render_charging_summary_png(
+    filepath: str | Path,
+    result: SimulationResult,
+    *,
+    dpi: int = 150,
+) -> Path:
+    """Render a 4-panel Charging (KPFM) summary PNG using OO Matplotlib."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    chg_res = _require_charging_result(result)
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    fig = Figure(figsize=(11.0, 9.0), dpi=dpi)
+    canvas = FigureCanvasAgg(fig)
+
+    r_mm = m_to_mm(result.grid.wafer_radius_m)
+    extent = (-r_mm, r_mm, -r_mm, r_mm)
+
+    ax1 = fig.add_subplot(2, 2, 1)
+    v_masked = np.where(result.grid.wafer_mask, chg_res.final_surface_potential_v, np.nan)
+    v_bound = max(1.0e-6, chg_res.max_abs_potential_v)
+    im = ax1.imshow(
+        v_masked,
+        origin="lower",
+        extent=extent,
+        cmap="RdBu_r",
+        vmin=-v_bound,
+        vmax=v_bound,
+        aspect="equal",
+    )
+    fig.colorbar(im, ax=ax1, label="Surface Potential (V)")
+    ax1.set_title(
+        f"{result.recipe_name} — Surface Potential (Mean {chg_res.mean_potential_v:+.3g} V)"
+    )
+    ax1.set_xlabel("X (mm)")
+    ax1.set_ylabel("Y (mm)")
+
+    ax2 = fig.add_subplot(2, 2, 2)
+    prof = chg_res.radial_surface_potential_v
+    valid = ~np.isnan(prof.mean)
+    r_v = prof.r_centers_mm[valid]
+    m_v = prof.mean[valid]
+    s_v = prof.std[valid]
+    ax2.plot(r_v, m_v, color="#1d4ed8", linewidth=2.0)
+    ax2.fill_between(r_v, m_v - s_v, m_v + s_v, alpha=0.2, color="#1d4ed8")
+    ax2.axhline(0.0, color="#6b7280", linestyle="--", linewidth=1.0)
+    ax2.set_title("Radial Surface Potential Profile")
+    ax2.set_xlabel("Radius (mm)")
+    ax2.set_ylabel("Surface Potential (V)")
+    ax2.grid(True, alpha=0.3)
+
+    ax3 = fig.add_subplot(2, 2, 3)
+    ax3.plot(chg_res.time_s, chg_res.mean_potential_history_v, color="#1d4ed8", linewidth=2.0, label="Mean (V)")
+    ax3.plot(chg_res.time_s, chg_res.max_abs_potential_history_v, color="#dc2626", linestyle="--", linewidth=1.6, label="Max |V|")
+    ax3.set_title("Surface Potential Evolution")
+    ax3.set_xlabel("Time (s)")
+    ax3.set_ylabel("Potential (V)")
+    ax3.legend(loc="best", fontsize=8)
+    ax3.grid(True, alpha=0.3)
+
+    ax4 = fig.add_subplot(2, 2, 4)
+    prof_tau = result.radial_wall_shear_pa
+    valid_t = ~np.isnan(prof_tau.mean)
+    ax4.plot(prof_tau.r_centers_mm[valid_t], prof_tau.mean[valid_t], color="#9467bd", linewidth=2.0)
+    ax4.set_title("Final Radial Wall Shear Stress")
+    ax4.set_xlabel("Radius (mm)")
+    ax4.set_ylabel("Wall Shear Stress (Pa)")
+    ax4.grid(True, alpha=0.3)
 
     fig.tight_layout()
     canvas.print_png(str(path))
