@@ -210,6 +210,45 @@ class TestConvergenceAndMultiProcess:
         # Fluid dried down after IPA spin-dry phase
         assert res.final_wet_coverage_pct < max(res.time_series.wet_coverage_pct)
 
+    def test_run_simulation_without_chemistry_matches_film_physics(self) -> None:
+        recipe = Recipe(
+            name="h_only_runner_check",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=0.4,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=-60.0, speed=40.0), Step(pos=20.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        machine = MachineConfig.eos()
+        cfg = SimConfig(grid_resolution=80)
+        res_chem = run_simulation(recipe, machine, cfg, dt_macro_s=0.05, track_chemistry=True)
+        res_honly = run_simulation(recipe, machine, cfg, dt_macro_s=0.05, track_chemistry=False)
+
+        assert np.allclose(res_honly.final_film_thickness_um, res_chem.final_film_thickness_um, rtol=1e-12, atol=1e-12)
+        assert res_honly.final_wet_coverage_pct == pytest.approx(res_chem.final_wet_coverage_pct, abs=1e-12)
+        assert res_honly.mass_balance.relative_error < 1e-6
+        assert np.any(res_chem.final_chemical_freshness > 0.0)
+        assert np.all(res_honly.final_chemical_freshness == 0.0)
+
+        from eos_sim.physics.etching import EtchingModule
+
+        res_etch = run_simulation(
+            recipe,
+            machine,
+            cfg,
+            modules=[EtchingModule(record_keyframes=False)],
+            dt_macro_s=0.05,
+            track_chemistry=False,
+        )
+        assert np.any(res_etch.final_chemical_freshness > 0.0)
+        assert res_etch.module_outputs["etching"].mean_etch_amount > 0.0
+
 
 class TestPORIntegrationAndHeadless:
     def test_run_simulation_on_legacy_por_txt(self) -> None:

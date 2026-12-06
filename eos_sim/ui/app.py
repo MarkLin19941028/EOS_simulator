@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import replace
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from typing import Any, Literal
 import uuid
@@ -14,7 +17,6 @@ import zipfile
 import numpy as np
 import pandas as pd  # type: ignore[import-untyped]
 import streamlit as st
-import streamlit.components.v1 as components
 
 from eos_sim.calibration import (
     CORE_PARAMETERS_BY_TARGET,
@@ -73,20 +75,23 @@ from eos_sim.reporting.export import (
     export_comparison_summary_csv,
     export_defect_map_csv,
     export_etching_radial_csv,
-    export_moving_pattern_csv,
     export_pre_radial_csv,
     export_radial_profile_csv,
     export_time_series_csv,
     render_charging_summary_png,
     render_etching_summary_png,
     render_film_summary_png,
-    render_moving_pattern_png,
     render_pre_summary_png,
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobStatus
+from eos_sim.reporting.live_export import (
+    render_live_moving_pattern_png,
+    render_live_preview_video_mp4,
+)
 from eos_sim.ui.live_preview import (
     build_live_preview_payload,
-    render_live_preview_html,
+    compute_live_preview_film,
+    render_live_preview_component,
 )
 from eos_sim.ui.process_strip import (
     apply_process_strip_action,
@@ -190,8 +195,8 @@ def _init_session_state() -> None:
         st.session_state.recipe_editor_rev = 0
     if "recipe" not in st.session_state:
         _set_active_bundle(*_default_bundle())
-    if "initial_film_um" not in st.session_state:
-        st.session_state.initial_film_um = 0.0
+    # Temporarily force dry wafer start (0.0 um) across all pages/sessions.
+    st.session_state.initial_film_um = 0.0
     if "active_job_id" not in st.session_state:
         st.session_state.active_job_id = None
     if "last_job_error" not in st.session_state:
@@ -276,6 +281,14 @@ def _init_session_state() -> None:
         st.session_state.live_preview_auto_update = True
     if "live_preview_session_id" not in st.session_state:
         st.session_state.live_preview_session_id = uuid.uuid4().hex
+    if "last_live_preview_nonce" not in st.session_state:
+        st.session_state.last_live_preview_nonce = None
+    if "live_preview_show_film" not in st.session_state:
+        st.session_state.live_preview_show_film = True
+    if "live_preview_speed" not in st.session_state:
+        st.session_state.live_preview_speed = 1.0
+    if "live_preview_pending_download" not in st.session_state:
+        st.session_state.live_preview_pending_download = None
     if "selected_process_idx" not in st.session_state:
         st.session_state.selected_process_idx = 0
     if "last_process_strip_nonce" not in st.session_state:
@@ -326,6 +339,79 @@ def _sync_fluid_widget_keys(idx: int, fluid: FluidProperties, rev: int) -> None:
     st.session_state[f"fdens_{rev}_{idx}"] = float(fluid.density_kg_m3)
     st.session_state[f"fcond_{rev}_{idx}"] = float(fluid.conductivity_s_m)
     st.session_state[f"feps_{rev}_{idx}"] = float(fluid.relative_permittivity)
+
+
+def _prompt_save_file_path(
+    default_name: str,
+    *,
+    prompt: str,
+    default_ext: str,
+) -> tuple[Literal["selected", "canceled", "unavailable"], Path | None]:
+    """Open an OS-native Save As dialog and return (status, chosen_path)."""
+    ext = default_ext if default_ext.startswith(".") else f".{default_ext}"
+
+    def _normalize_path(raw_path: str) -> Path:
+        chosen = Path(raw_path.strip())
+        if chosen.suffix.lower() != ext.lower():
+            chosen = Path(f"{chosen}{ext}")
+        return chosen
+
+    if sys.platform == "darwin":
+        script = (
+            "on run argv\n"
+            "    set promptText to item 1 of argv\n"
+            "    set defaultName to item 2 of argv\n"
+            "    activate\n"
+            "    set chosenFile to choose file name with prompt promptText default name defaultName\n"
+            "    return POSIX path of chosenFile\n"
+            "end run"
+        )
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e", script, "--", prompt, default_name],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except Exception:
+            return "unavailable", None
+
+        if proc.returncode == 0 and proc.stdout.strip():
+            return "selected", _normalize_path(proc.stdout)
+        err_lower = (proc.stderr or "").lower()
+        if "user canceled" in err_lower or "-128" in err_lower:
+            return "canceled", None
+        return "unavailable", None
+
+    tk_code = (
+        "import sys, tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "root.attributes('-topmost', True)\n"
+        "p = filedialog.asksaveasfilename(\n"
+        "    title=sys.argv[1],\n"
+        "    initialfile=sys.argv[2],\n"
+        "    defaultextension=sys.argv[3],\n"
+        ")\n"
+        "root.destroy()\n"
+        "print(p or '')\n"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", tk_code, prompt, default_name, ext],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except Exception:
+        return "unavailable", None
+
+    if proc.returncode != 0:
+        return "unavailable", None
+    if proc.stdout.strip():
+        return "selected", _normalize_path(proc.stdout)
+    return "canceled", None
 
 
 def _render_live_preview_section(
@@ -428,51 +514,82 @@ def _render_live_preview_section(
         st.warning(f"Unable to build live preview: {exc}")
         return
 
-    components.html(render_live_preview_html(payload), height=495, scrolling=False)
+    pending_dl = st.session_state.live_preview_pending_download
+    if pending_dl is not None:
+        st.session_state.live_preview_pending_download = None
 
-    cached_files: dict[str, Path] = (
-        st.session_state.mp_preview_files
-        if st.session_state.mp_preview_key == preview_key
-        else {}
-    )
-    png_path = cached_files.get("png")
-    csv_path = cached_files.get("csv")
-    has_cached = (
-        png_path is not None
-        and csv_path is not None
-        and png_path.exists()
-        and csv_path.exists()
+    preview_action = render_live_preview_component(
+        payload,
+        initial_show_film=bool(st.session_state.live_preview_show_film),
+        initial_speed=float(st.session_state.live_preview_speed),
+        pending_download=pending_dl,
+        key="live_preview_widget",
     )
 
-    b_gen, b_png, b_csv = st.columns([1.4, 1.3, 1.3])
-    with b_gen:
-        if st.button("Generate Moving Pattern PNG & CSV"):
-            out_dir: Path = st.session_state.export_dir
-            safe_name = _sanitize_filename(recipe.name)
-            gen_csv = export_moving_pattern_csv(
-                out_dir / f"{safe_name}_moving_pattern.csv", recipe, machine, cfg
+    if isinstance(preview_action, dict) and _consume_component_nonce(
+        "last_live_preview_nonce", preview_action
+    ):
+        show_film = bool(preview_action.get("show_film", True))
+        speed = float(preview_action.get("speed", 1.0))
+        st.session_state.live_preview_show_film = show_film
+        st.session_state.live_preview_speed = speed
+        out_dir: Path = st.session_state.export_dir
+        safe_name = _sanitize_filename(recipe.name)
+        act_type = preview_action.get("type")
+
+        if act_type in ("generate_video", "generate_pattern_png"):
+            is_video = act_type == "generate_video"
+            if is_video:
+                speed_tag = f"{speed:g}".replace(".", "p")
+                film_tag = "film" if show_film else "nofilm"
+                default_name = f"{safe_name}_live_preview_{film_tag}_{speed_tag}x.mp4"
+                dialog_prompt = "Save Live Preview Video (.mp4)"
+                default_ext = ".mp4"
+                mime = "video/mp4"
+            else:
+                default_name = f"{safe_name}_moving_pattern.png"
+                dialog_prompt = "Save Moving Pattern (.png)"
+                default_ext = ".png"
+                mime = "image/png"
+
+            save_status, target_path = _prompt_save_file_path(
+                default_name,
+                prompt=dialog_prompt,
+                default_ext=default_ext,
             )
-            gen_png = render_moving_pattern_png(
-                out_dir / f"{safe_name}_moving_pattern.png", recipe, machine, cfg
-            )
-            st.session_state.mp_preview_key = preview_key
-            st.session_state.mp_preview_files = {"png": gen_png, "csv": gen_csv}
-            st.rerun()
-    if has_cached and png_path is not None and csv_path is not None:
-        with b_png:
-            st.download_button(
-                "Download Moving Pattern PNG",
-                data=png_path.read_bytes(),
-                file_name=png_path.name,
-                mime="image/png",
-            )
-        with b_csv:
-            st.download_button(
-                "Download Moving Pattern CSV",
-                data=csv_path.read_bytes(),
-                file_name=csv_path.name,
-                mime="text/csv",
-            )
+            if save_status == "canceled":
+                st.rerun()
+            else:
+                render_target = (
+                    target_path
+                    if (save_status == "selected" and target_path is not None)
+                    else (out_dir / default_name)
+                )
+                if is_video:
+                    export_payload = payload
+                    if show_film and export_payload.get("film") is None:
+                        with st.spinner("Computing liquid film & rendering video (.mp4)..."):
+                            film_dict = compute_live_preview_film(recipe, machine, cfg)
+                        export_payload = {**payload, "film": film_dict}
+                    with st.spinner("Generating live preview video (.mp4)..."):
+                        render_live_preview_video_mp4(
+                            render_target,
+                            export_payload,
+                            show_film=show_film,
+                            playback_speed=speed,
+                        )
+                else:
+                    with st.spinner("Generating moving pattern (.png)..."):
+                        render_live_moving_pattern_png(render_target, payload)
+
+                if not (save_status == "selected" and target_path is not None):
+                    st.session_state.live_preview_pending_download = {
+                        "filename": default_name,
+                        "mime": mime,
+                        "data_b64": base64.b64encode(render_target.read_bytes()).decode("ascii"),
+                        "nonce": uuid.uuid4().hex,
+                    }
+                st.rerun()
 
 
 def _render_process_controls(idx: int, proc: Process, *, compact: bool, rev: int) -> None:
@@ -725,14 +842,20 @@ def _render_recipe_editor_page() -> None:
                 key=f"spin_dir_{rev}",
             )
             recipe.spin_dir = "ccw" if spin_dir_choice == "ccw" else "cw"
-            st.session_state.initial_film_um = st.number_input(
-                "Initial Film Thickness (um)",
-                min_value=0.0,
-                max_value=500.0,
-                value=float(st.session_state.initial_film_um),
-                step=1.0,
-                key=f"init_film_um_{rev}",
-            )
+            # Temporarily force dry wafer start (0.0 um) for all simulations.
+            # Re-enable Initial Film Thickness (um) when needed for:
+            # 1) Standalone Dry Spin testing without running upstream dispense steps
+            # 2) Wet-in / mid-process sub-recipes (wafer enters already wet)
+            # 3) Spin-dry physics calibration against known initial liquid volume
+            st.session_state.initial_film_um = 0.0
+            # st.session_state.initial_film_um = st.number_input(
+            #     "Initial Film Thickness (um)",
+            #     min_value=0.0,
+            #     max_value=500.0,
+            #     value=float(st.session_state.initial_film_um),
+            #     step=1.0,
+            #     key=f"init_film_um_{rev}",
+            # )
 
     with col3:
         with st.expander("Solver & Physics Settings", expanded=False):
@@ -907,6 +1030,7 @@ def _render_film_explorer_page() -> None:
                 cfg,
                 initial_film_thickness_um=float(st.session_state.initial_film_um),
                 output_video_path=mp4_target,
+                track_chemistry=False,
             )
             st.session_state.active_job_id = job_id
             st.rerun()
@@ -1039,6 +1163,7 @@ def _render_film_explorer_page() -> None:
                 cfg,
                 initial_film_thickness_um=float(st.session_state.initial_film_um),
                 output_video_path=mp4_target,
+                track_chemistry=False,
             )
             st.session_state.active_job_id = job_id
             st.rerun()

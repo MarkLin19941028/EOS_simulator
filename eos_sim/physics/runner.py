@@ -216,6 +216,7 @@ def run_simulation(
     initial_freshness: float = 0.0,
     frame_callback: Callable[[FilmKeyframe], None] | None = None,
     record_keyframes: bool = True,
+    track_chemistry: bool = True,
 ) -> SimulationResult:
     """Execute a full headless 2D continuum thin-film simulation for a Recipe."""
     machine = machine_config if machine_config is not None else MachineConfig.eos()
@@ -278,6 +279,9 @@ def run_simulation(
     next_log_t = cfg.report_log_interval_s
 
     dry_tracker = _DryOutTracker(cfg.dry_out_threshold_pct, film_0.wet_coverage_pct, kin_0)
+    effective_track_chemistry = bool(
+        track_chemistry or any(getattr(m, "name", "") == "etching" for m in (modules or ()))
+    )
 
     t_cursor = 0.0
     while t_cursor < total_t - 1.0e-12:
@@ -297,6 +301,7 @@ def run_simulation(
                 fluid_si=fluid_si,
                 flow_rate_m3_s=st.flow_rate_m3_s,
                 nozzle_pos_wafer_m=st.nozzle_pos_wafer_m,
+                track_chemistry=effective_track_chemistry,
             )
             film_sub = solver.state()
             dry_tracker.update(t_cursor + (idx_sub + 1) * sub_dt, st, film_sub.wet_coverage_pct)

@@ -627,10 +627,17 @@ class TestPlotlyFigures:
         assert len(frames["t"]) > 2
         for key in (
             "t", "proc", "state", "step", "pt", "pd", "rpm", "ang",
-            "arm", "spray", "flow", "evap", "visc", "dens", "cx", "cy", "wx", "wy",
+            "arm", "spray", "flow", "evap", "visc", "dens", "cx", "cy", "wx", "wy", "cov",
         ):
             assert key in frames
             assert len(frames[key]) == len(frames["t"])
+
+        assert payload["wafer"]["nozzle_impact_radius_mm"] == pytest.approx(
+            cfg.nozzle_impact_radius_mm
+        )
+        cov = frames["cov"]
+        assert all(0.0 <= c <= 100.0 for c in cov)
+        assert all(cov[i] >= cov[i - 1] for i in range(1, len(cov)))
 
         assert "film" in payload
         film = payload["film"]
@@ -647,6 +654,14 @@ class TestPlotlyFigures:
         assert 'id="patternCanvas"' in html
         assert 'id="btnToggleFilm"' in html
         assert ">Hide Film</button>" in html
+        assert "#btnPlay {" in html
+        assert "width: 66px;" in html
+        assert "#btnToggleFilm {" in html
+        assert "width: 92px;" in html
+        assert ".section-card" in html
+        assert "Nozzle Coverage:" in html
+        assert "Generate video (.mp4)" in html
+        assert "Generate moving pattern (.png)" in html
         assert "Live Recipe Simulation (Chamber Frame)" in html
         assert "Lab Frame" not in html
         assert ".seg-group" not in html
@@ -824,9 +839,12 @@ class TestPlotlyFigures:
         button_labels = [b.label for b in at.button]
         assert "+ Add Process" not in button_labels
         assert "- Remove Last Process" not in button_labels
+        assert "Generate Moving Pattern PNG & CSV" not in button_labels
 
         download_labels = [d.label for d in at.get("download_button")]
         assert "Download Recipe (v2 JSON)" not in download_labels
+        assert "Download Video (.mp4)" not in download_labels
+        assert "Download Moving Pattern (.png)" not in download_labels
         assert "Export Recipe (v2 JSON)" in download_labels
         assert "Export Legacy Recipe (.txt)" in download_labels
 
@@ -834,6 +852,422 @@ class TestPlotlyFigures:
         assert ref_btn.key == "btn_refresh_live_preview"
         assert ref_btn.proto.type == "primary"
 
-        gen_btn = next(b for b in at.button if b.label == "Generate Moving Pattern PNG & CSV")
-        gen_btn.click().run()
-        assert not at.exception
+    def test_prompt_save_file_path_dialog_outcomes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import subprocess
+        from eos_sim.ui import app as ui_app
+
+        monkeypatch.setattr(ui_app.sys, "platform", "darwin")
+
+        # Selected path already containing extension
+        def _run_selected_ext(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="/tmp/my_video.mp4\n", stderr="")
+
+        monkeypatch.setattr(ui_app.subprocess, "run", _run_selected_ext)
+        status, chosen = ui_app._prompt_save_file_path(
+            "out.mp4", prompt="Save Video", default_ext=".mp4"
+        )
+        assert status == "selected"
+        assert chosen == Path("/tmp/my_video.mp4")
+
+        # Selected path missing extension -> auto-appends .png
+        def _run_selected_noext(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="/tmp/my_pattern\n", stderr="")
+
+        monkeypatch.setattr(ui_app.subprocess, "run", _run_selected_noext)
+        status, chosen = ui_app._prompt_save_file_path(
+            "pat.png", prompt="Save Pattern", default_ext=".png"
+        )
+        assert status == "selected"
+        assert chosen == Path("/tmp/my_pattern.png")
+
+        # User canceled dialog (-128)
+        def _run_canceled(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="execution error: User canceled. (-128)\n"
+            )
+
+        monkeypatch.setattr(ui_app.subprocess, "run", _run_canceled)
+        status, chosen = ui_app._prompt_save_file_path(
+            "out.mp4", prompt="Save Video", default_ext=".mp4"
+        )
+        assert status == "canceled"
+        assert chosen is None
+
+        # osascript unavailable / failed unexpectedly
+        def _run_failed(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="osascript failed")
+
+        monkeypatch.setattr(ui_app.subprocess, "run", _run_failed)
+        status, chosen = ui_app._prompt_save_file_path(
+            "out.mp4", prompt="Save Video", default_ext=".mp4"
+        )
+        assert status == "unavailable"
+        assert chosen is None
+
+    def test_nozzle_coverage_non_overlapping_and_dry_spin(self) -> None:
+        machine = MachineConfig.eos()
+        cfg = SimConfig(nozzle_impact_radius_mm=5.0)
+
+        dry_recipe = Recipe(
+            name="dry_only",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=0,
+                    flow_rate_ml_min=0.0,
+                    total_duration_s=1.0,
+                    spin_params=SpinParams(mode="Simple", rpm=500.0),
+                    fluid=FluidProperties.ipa(),
+                )
+            ],
+        )
+        dry_payload = build_live_preview_payload(dry_recipe, machine, cfg, include_film=False)
+        assert max(dry_payload["frames"]["cov"]) == 0.0
+
+        center_recipe = Recipe(
+            name="center_stationary",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=2.0,
+                    spin_params=SpinParams(mode="Simple", rpm=600.0),
+                    steps=[Step(pos=0.0, speed=0.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        center_payload = build_live_preview_payload(center_recipe, machine, cfg, include_film=False)
+        center_cov = center_payload["frames"]["cov"]
+        assert 0.0 < center_cov[-1] < 2.0
+
+        sweep_recipe = Recipe(
+            name="full_sweep",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=2.0,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=-90.0, speed=80.0), Step(pos=90.0, speed=80.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        sweep_payload = build_live_preview_payload(sweep_recipe, machine, cfg, include_film=False)
+        sweep_cov = sweep_payload["frames"]["cov"]
+        assert sweep_cov[0] == 0.0
+        assert sweep_cov[-1] > center_cov[-1] * 3.0
+        assert all(sweep_cov[i] >= sweep_cov[i - 1] for i in range(1, len(sweep_cov)))
+
+    def test_live_preview_component_remount_cleans_up_event_listeners(self) -> None:
+        import json
+        import shutil
+        import subprocess
+        from eos_sim.ui.live_preview import _COMPONENT_JS
+
+        node_bin = shutil.which("node")
+        assert node_bin is not None, "node is required to run JS component lifecycle tests"
+
+        component_js_commonjs = _COMPONENT_JS.replace(
+            "export default function(component)",
+            "function mountComponent(component)",
+            1,
+        )
+
+        harness_js = r"""
+const assert = require("node:assert/strict");
+
+function makeEventTarget() {
+  const listeners = new Map();
+  return {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      const set = listeners.get(type);
+      if (set) set.delete(fn);
+    },
+    dispatchEvent(type, ev = {}) {
+      const set = listeners.get(type);
+      if (!set) return;
+      for (const fn of Array.from(set)) {
+        fn(ev);
+      }
+    },
+  };
+}
+
+function makeFakeCtx() {
+  return {
+    clearRect() {},
+    fillRect() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    closePath() {},
+    stroke() {},
+    fill() {},
+    arc() {},
+    clip() {},
+    save() {},
+    restore() {},
+    translate() {},
+    rotate() {},
+    drawImage() {},
+    setLineDash() {},
+    fillText() {},
+    createImageData(w, h) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
+    putImageData() {},
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    lineJoin: "round",
+    lineCap: "round",
+    font: "",
+    imageSmoothingEnabled: true,
+  };
+}
+
+function makeElement(id) {
+  const et = makeEventTarget();
+  const classSet = new Set();
+  const ctx = makeFakeCtx();
+  return Object.assign(et, {
+    id,
+    value: "0",
+    max: "0",
+    textContent: "",
+    width: 500,
+    height: 410,
+    style: { setProperty() {} },
+    classList: {
+      toggle(name, force) {
+        if (force === undefined) {
+          if (classSet.has(name)) classSet.delete(name);
+          else classSet.add(name);
+        } else if (force) {
+          classSet.add(name);
+        } else {
+          classSet.delete(name);
+        }
+      },
+      contains(name) { return classSet.has(name); },
+    },
+    getContext() { return ctx; },
+    getBoundingClientRect() { return { width: 500, height: 410 }; },
+    click() { this.dispatchEvent("click", {}); },
+  });
+}
+
+function createDOM() {
+  const bySelector = {
+    "#btnPlay": makeElement("btnPlay"),
+    "#btnReset": makeElement("btnReset"),
+    "#btnToggleFilm": makeElement("btnToggleFilm"),
+    "#btnSlower": makeElement("btnSlower"),
+    "#btnFaster": makeElement("btnFaster"),
+    "#btnGenVideo": makeElement("btnGenVideo"),
+    "#btnGenPatternPng": makeElement("btnGenPatternPng"),
+    "#videoMeta": makeElement("videoMeta"),
+    "#patternMeta": makeElement("patternMeta"),
+    "#speedLbl": makeElement("speedLbl"),
+    "#scrubber": makeElement("scrubber"),
+    "#timeReadout": makeElement("timeReadout"),
+    "#chamberCanvas": makeElement("chamberCanvas"),
+    "#patternCanvas": makeElement("patternCanvas"),
+    ".canvases": makeElement("canvases"),
+  };
+  const root = {
+    style: { setProperty() {} },
+    querySelector(sel) { return bySelector[sel] || null; },
+  };
+  const parentElement = {
+    querySelector(sel) { return sel === "#live-preview-root" ? root : null; },
+    appendChild() {},
+  };
+  return { parentElement, els: bySelector };
+}
+
+function makePayload(totalDur, nFrames) {
+  const t = [];
+  const proc = [];
+  const state = [];
+  const step = [];
+  const pt = [];
+  const pd = [];
+  const rpm = [];
+  const ang = [];
+  const arm = [];
+  const spray = [];
+  const flow = [];
+  const evap = [];
+  const visc = [];
+  const dens = [];
+  const cx = [];
+  const cy = [];
+  const wx = [];
+  const wy = [];
+  const cov = [];
+  for (let i = 0; i < nFrames; i++) {
+    const ti = nFrames > 1 ? (totalDur * i) / (nFrames - 1) : 0;
+    t.push(Number(ti.toFixed(4)));
+    proc.push(1);
+    state.push("RUNNING_PROCESS");
+    step.push("Dry Spin");
+    pt.push(Number(ti.toFixed(4)));
+    pd.push(totalDur);
+    rpm.push(1000);
+    ang.push(ti * 10);
+    arm.push(0);
+    spray.push(0);
+    flow.push(0);
+    evap.push(0);
+    visc.push(1);
+    dens.push(998);
+    cx.push(null);
+    cy.push(null);
+    wx.push(null);
+    wy.push(null);
+    cov.push(0);
+  }
+  return {
+    recipe_name: `recipe_${totalDur}`,
+    spin_dir: "ccw",
+    total_duration_s: totalDur,
+    wafer: { radius_mm: 150, notch_depth_mm: 15, notch_half_width_mm: 7.5, nozzle_impact_radius_mm: 5 },
+    arms: [],
+    frames: { t, proc, state, step, pt, pd, rpm, ang, arm, spray, flow, evap, visc, dens, cx, cy, wx, wy, cov },
+    film: null,
+  };
+}
+
+const windowTarget = makeEventTarget();
+global.window = Object.assign(windowTarget, { devicePixelRatio: 1 });
+global.document = { createElement() { return makeElement("offscreen"); } };
+global.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+global.ResizeObserver = class { observe() {} disconnect() {} };
+
+let nextRafId = 1;
+const rafQueue = new Map();
+global.requestAnimationFrame = (cb) => {
+  const id = nextRafId++;
+  rafQueue.set(id, cb);
+  return id;
+};
+global.cancelAnimationFrame = (id) => {
+  rafQueue.delete(id);
+};
+function stepRaf(ts) {
+  const entries = Array.from(rafQueue.entries());
+  rafQueue.clear();
+  for (const [, cb] of entries) {
+    cb(ts);
+  }
+}
+
+""" + component_js_commonjs + r"""
+
+// Scenario 1: Runaway playback past new 5.0s duration up to old 29.7s duration
+{
+  const { parentElement, els } = createDOM();
+  let triggerCalls = 0;
+  const setTriggerValue = () => { triggerCalls += 1; };
+
+  const cleanup1 = mountComponent({
+    data: { payload: makePayload(29.7, 892), initial_show_film: true, initial_speed: 1.0, canvas_height_px: 410 },
+    setTriggerValue,
+    parentElement,
+  });
+  if (typeof cleanup1 === "function") cleanup1();
+
+  const cleanup2 = mountComponent({
+    data: { payload: makePayload(5.0, 151), initial_show_film: true, initial_speed: 1.0, canvas_height_px: 410 },
+    setTriggerValue,
+    parentElement,
+  });
+
+  els["#btnPlay"].click();
+  let ts = 1000;
+  stepRaf(ts);
+  for (let i = 0; i < 150; i++) {
+    ts += 100;
+    stepRaf(ts);
+  }
+  assert.equal(els["#timeReadout"].textContent, "5.00s / 5.00s");
+  assert.equal(rafQueue.size, 0);
+  if (typeof cleanup2 === "function") cleanup2();
+}
+
+// Scenario 2: Stuck scrubber clamped to old shorter N (151 -> max index 150) after remounting to 29.7s (892 frames)
+{
+  const { parentElement, els } = createDOM();
+  const setTriggerValue = () => {};
+
+  const cleanup1 = mountComponent({
+    data: { payload: makePayload(5.0, 151), initial_show_film: true, initial_speed: 1.0, canvas_height_px: 410 },
+    setTriggerValue,
+    parentElement,
+  });
+  if (typeof cleanup1 === "function") cleanup1();
+
+  const cleanup2 = mountComponent({
+    data: { payload: makePayload(29.7, 892), initial_show_film: true, initial_speed: 1.0, canvas_height_px: 410 },
+    setTriggerValue,
+    parentElement,
+  });
+
+  els["#scrubber"].value = "600";
+  els["#scrubber"].dispatchEvent("input", {});
+  assert.equal(els["#scrubber"].value, "600");
+  const curSecs = Number(els["#timeReadout"].textContent.split("s")[0]);
+  assert.ok(curSecs > 15.0, `Expected scrubber time > 15s, got ${els["#timeReadout"].textContent}`);
+  assert.ok(els["#timeReadout"].textContent.endsWith("/ 29.70s"), `Unexpected readout: ${els["#timeReadout"].textContent}`);
+  if (typeof cleanup2 === "function") cleanup2();
+}
+
+// Scenario 3: Duplicate click handlers & btnPlay label reset when remounted while playing
+{
+  const { parentElement, els } = createDOM();
+  let triggerCalls = 0;
+  const setTriggerValue = () => { triggerCalls += 1; };
+
+  const cleanup1 = mountComponent({
+    data: { payload: makePayload(5.0, 151), initial_show_film: true, initial_speed: 1.0, canvas_height_px: 410 },
+    setTriggerValue,
+    parentElement,
+  });
+  els["#btnPlay"].click();
+  assert.equal(els["#btnPlay"].textContent, "Pause");
+  if (typeof cleanup1 === "function") cleanup1();
+
+  const cleanup2 = mountComponent({
+    data: { payload: makePayload(5.0, 151), initial_show_film: true, initial_speed: 1.0, canvas_height_px: 410 },
+    setTriggerValue,
+    parentElement,
+  });
+  assert.equal(els["#btnPlay"].textContent, "Play");
+
+  els["#btnFaster"].click();
+  assert.equal(els["#speedLbl"].textContent, "2x");
+
+  els["#btnToggleFilm"].click();
+  assert.equal(els["#btnToggleFilm"].textContent, "Show Film");
+
+  els["#btnGenVideo"].click();
+  assert.equal(triggerCalls, 1);
+  if (typeof cleanup2 === "function") cleanup2();
+}
+"""
+        proc = subprocess.run(
+            [node_bin, "-"],
+            input=harness_js,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+

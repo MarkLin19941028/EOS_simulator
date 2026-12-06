@@ -7,7 +7,10 @@ Authoritative thin-film physics and async preview management live in
 from __future__ import annotations
 
 import json
-from typing import Any
+import math
+from typing import Any, Sequence
+
+import numpy as np
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.kinematics import ArmState, build_kinematics_timeline
@@ -27,8 +30,140 @@ __all__ = [
     "PreviewJobStatus",
     "build_live_preview_payload",
     "compute_live_preview_film",
+    "compute_nozzle_coverage_series",
+    "render_live_preview_component",
     "render_live_preview_html",
 ]
+
+_LIVE_PREVIEW_COMPONENT: Any = None
+
+
+def _stamp_disk_numpy(
+    covered: np.ndarray, px: int, py: int, r_px: int, grid_size: int
+) -> None:
+    y0 = max(0, py - r_px)
+    y1 = min(grid_size, py + r_px + 1)
+    x0 = max(0, px - r_px)
+    x1 = min(grid_size, px + r_px + 1)
+    if x0 >= x1 or y0 >= y1:
+        return
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    covered[y0:y1, x0:x1][(xx - px) ** 2 + (yy - py) ** 2 <= r_px * r_px] = 1
+
+
+def compute_nozzle_coverage_series(
+    f_proc: Sequence[int],
+    f_spray: Sequence[int],
+    f_ang: Sequence[float],
+    f_cx: Sequence[float | None],
+    f_cy: Sequence[float | None],
+    *,
+    wafer_radius_mm: float,
+    nozzle_radius_mm: float,
+    grid_size: int = 300,
+) -> list[float]:
+    """Compute cumulative non-overlapping nozzle swept area (%) over the wafer disc."""
+    n = len(f_proc)
+    if n == 0:
+        return []
+    r_mm = float(wafer_radius_mm)
+    if r_mm <= 0.0 or grid_size <= 1:
+        return [0.0] * n
+
+    coords = -r_mm + (np.arange(grid_size, dtype=np.float64) + 0.5) * (2.0 * r_mm / grid_size)
+    xx, yy = np.meshgrid(coords, coords, indexing="xy")
+    wafer_mask = (xx * xx + yy * yy) <= (r_mm * r_mm)
+    wafer_px = int(np.count_nonzero(wafer_mask))
+    if wafer_px <= 0:
+        return [0.0] * n
+
+    _cv2: Any
+    try:
+        import cv2 as _cv2  # type: ignore[import-untyped]
+    except Exception:
+        _cv2 = None
+
+    covered = np.zeros((grid_size, grid_size), dtype=np.uint8)
+    span_px = float(grid_size - 1)
+    inv_diam = 1.0 / (2.0 * r_mm)
+    r_px = max(1, int(round(max(0.0, float(nozzle_radius_mm)) * inv_diam * span_px)))
+    line_thick = max(1, 2 * r_px)
+
+    def to_px(cxi: float, cyi: float, ai: float) -> tuple[int, int]:
+        cos_a = math.cos(ai)
+        sin_a = math.sin(ai)
+        wx = cxi * cos_a + cyi * sin_a
+        wy = -cxi * sin_a + cyi * cos_a
+        px = int(round((wx + r_mm) * inv_diam * span_px))
+        py = int(round((r_mm - wy) * inv_diam * span_px))
+        return px, py
+
+    cov_series: list[float] = []
+    last_cov = 0.0
+    prev_pt: tuple[int, int] | None = None
+
+    for i in range(n):
+        spr = int(f_spray[i] or 0) == 1
+        cx = f_cx[i]
+        cy = f_cy[i]
+        if spr and cx is not None and cy is not None:
+            cont = (
+                i > 0
+                and int(f_spray[i - 1] or 0) == 1
+                and int(f_proc[i] or 0) == int(f_proc[i - 1] or 0)
+                and f_cx[i - 1] is not None
+                and f_cy[i - 1] is not None
+            )
+            if cont:
+                a0 = float(f_ang[i - 1] or 0.0)
+                a1 = float(f_ang[i] or 0.0)
+                cx0 = float(f_cx[i - 1])  # type: ignore[arg-type]
+                cy0 = float(f_cy[i - 1])  # type: ignore[arg-type]
+                cx1 = float(cx)
+                cy1 = float(cy)
+                d_ang = abs(a1 - a0)
+                sub_steps = max(1, min(256, math.ceil(d_ang / 0.08)))
+                if prev_pt is None:
+                    prev_pt = to_px(cx0, cy0, a0)
+                    if _cv2 is not None:
+                        _cv2.circle(covered, prev_pt, r_px, 1, thickness=-1)
+                    else:
+                        _stamp_disk_numpy(covered, prev_pt[0], prev_pt[1], r_px, grid_size)
+                for k in range(1, sub_steps + 1):
+                    u = k / sub_steps
+                    cxi = cx0 + (cx1 - cx0) * u
+                    cyi = cy0 + (cy1 - cy0) * u
+                    ai = a0 + (a1 - a0) * u
+                    cur_pt = to_px(cxi, cyi, ai)
+                    if _cv2 is not None:
+                        _cv2.line(covered, prev_pt, cur_pt, 1, thickness=line_thick)
+                        _cv2.circle(covered, cur_pt, r_px, 1, thickness=-1)
+                    else:
+                        seg_steps = max(
+                            1,
+                            int(math.ceil(math.hypot(cur_pt[0] - prev_pt[0], cur_pt[1] - prev_pt[1]) / max(1.0, r_px * 0.5))),
+                        )
+                        for s_idx in range(1, seg_steps + 1):
+                            su = s_idx / seg_steps
+                            ix = int(round(prev_pt[0] + (cur_pt[0] - prev_pt[0]) * su))
+                            iy = int(round(prev_pt[1] + (cur_pt[1] - prev_pt[1]) * su))
+                            _stamp_disk_numpy(covered, ix, iy, r_px, grid_size)
+                    prev_pt = cur_pt
+            else:
+                cur_pt = to_px(float(cx), float(cy), float(f_ang[i] or 0.0))
+                if _cv2 is not None:
+                    _cv2.circle(covered, cur_pt, r_px, 1, thickness=-1)
+                else:
+                    _stamp_disk_numpy(covered, cur_pt[0], cur_pt[1], r_px, grid_size)
+                prev_pt = cur_pt
+
+            covered_px = int(np.count_nonzero((covered > 0) & wafer_mask))
+            last_cov = max(last_cov, min(100.0, max(0.0, 100.0 * covered_px / float(wafer_px))))
+        else:
+            prev_pt = None
+        cov_series.append(round(last_cov, 2))
+
+    return cov_series
 
 
 def build_live_preview_payload(
@@ -129,6 +264,16 @@ def build_live_preview_payload(
             f_wx.append(None)
             f_wy.append(None)
 
+    f_cov = compute_nozzle_coverage_series(
+        f_proc,
+        f_spray,
+        f_ang,
+        f_cx,
+        f_cy,
+        wafer_radius_mm=float(machine.wafer.radius_mm),
+        nozzle_radius_mm=float(sim_config.nozzle_impact_radius_mm),
+    )
+
     film_payload = (
         film_data
         if film_data is not None
@@ -152,6 +297,7 @@ def build_live_preview_payload(
             "radius_mm": float(machine.wafer.radius_mm),
             "notch_depth_mm": float(machine.wafer.notch_depth_mm),
             "notch_half_width_mm": float(machine.wafer.notch_half_width_mm),
+            "nozzle_impact_radius_mm": float(sim_config.nozzle_impact_radius_mm),
         },
         "arms": [
             {
@@ -180,134 +326,150 @@ def build_live_preview_payload(
             "cy": f_cy,
             "wx": f_wx,
             "wy": f_wy,
+            "cov": f_cov,
         },
         "film": film_payload,
     }
 
 
-def render_live_preview_html(
-    payload: dict[str, Any],
-    *,
-    canvas_height_px: int = 410,
-) -> str:
-    """Render a self-contained 60 FPS HTML5 Canvas widget for chamber simulation and Moving Pattern."""
-    payload_json = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
-    n_frames = len(payload.get("frames", {}).get("t", []))
-    max_idx = max(0, n_frames - 1)
-    total_dur = float(payload.get("total_duration_s", 0.0))
-    height_px = max(240, canvas_height_px)
+_PREVIEW_CSS = """
+:host {
+  display: block;
+  width: 100%;
+  color: #e6edf3;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; }
+.wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  --canvas-height: 410px;
+}
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #14171c;
+  border: 1px solid #2a303a;
+  border-radius: 8px;
+}
+.btn {
+  background: #232832;
+  color: #e6edf3;
+  border: 1px solid #3a4250;
+  border-radius: 6px;
+  padding: 5px 11px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+}
+.btn:hover { background: #2f3644; border-color: #4ce8ff; }
+.btn-primary {
+  background: #175d73;
+  border-color: #4ce8ff;
+  color: #ffffff;
+}
+.btn-primary:hover { background: #1e7894; }
+#btnPlay {
+  width: 66px;
+  text-align: center;
+  white-space: nowrap;
+}
+#btnToggleFilm {
+  width: 92px;
+  text-align: center;
+  white-space: nowrap;
+}
+.speed-lbl {
+  min-width: 50px;
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  color: #4ce8ff;
+  font-weight: 600;
+}
+.scrubber-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+input[type="range"] {
+  flex: 1;
+  accent-color: #4ce8ff;
+  cursor: pointer;
+}
+.time-readout {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: #c5ced8;
+  min-width: 108px;
+  text-align: right;
+}
+.canvases {
+  display: flex;
+  gap: 14px;
+  width: 100%;
+  align-items: stretch;
+}
+.section-card {
+  flex: 1 1 0;
+  min-width: 0;
+  background: #0b0e14;
+  border: 1.5px solid #4a5568;
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.panel {
+  width: 100%;
+  background: #050608;
+  border: 1px solid #2a303a;
+  border-radius: 8px;
+  overflow: hidden;
+  position: relative;
+}
+.panel-title {
+  position: absolute;
+  top: 7px;
+  right: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #9aa6b4;
+  background: rgba(5, 6, 8, 0.72);
+  padding: 2px 6px;
+  border-radius: 4px;
+  pointer-events: none;
+}
+.card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.footer-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: #9aa6b4;
+  white-space: nowrap;
+}
+canvas {
+  display: block;
+  width: 100%;
+  height: var(--canvas-height, 410px);
+}
+"""
 
-    # Avoid double-brace escaping issues by substituting explicit placeholder tokens.
-    template = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<style>
-  * { box-sizing: border-box; }
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: transparent;
-    color: #e6edf3;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    overflow: hidden;
-  }
-  .wrap {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    width: 100%;
-  }
-  .toolbar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
-    background: #14171c;
-    border: 1px solid #2a303a;
-    border-radius: 8px;
-  }
-  .btn {
-    background: #232832;
-    color: #e6edf3;
-    border: 1px solid #3a4250;
-    border-radius: 6px;
-    padding: 5px 11px;
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-    user-select: none;
-  }
-  .btn:hover { background: #2f3644; border-color: #4ce8ff; }
-  .btn-primary {
-    background: #175d73;
-    border-color: #4ce8ff;
-    color: #ffffff;
-  }
-  .btn-primary:hover { background: #1e7894; }
-  .speed-lbl {
-    min-width: 50px;
-    text-align: center;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 13px;
-    color: #4ce8ff;
-    font-weight: 600;
-  }
-  .scrubber-wrap {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex: 1 1 220px;
-    min-width: 180px;
-  }
-  input[type="range"] {
-    flex: 1;
-    accent-color: #4ce8ff;
-    cursor: pointer;
-  }
-  .time-readout {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
-    color: #c5ced8;
-    min-width: 108px;
-    text-align: right;
-  }
-  .canvases {
-    display: flex;
-    gap: 12px;
-    width: 100%;
-  }
-  .panel {
-    flex: 1 1 0;
-    min-width: 0;
-    background: #050608;
-    border: 1px solid #2a303a;
-    border-radius: 8px;
-    overflow: hidden;
-    position: relative;
-  }
-  .panel-title {
-    position: absolute;
-    top: 7px;
-    right: 10px;
-    font-size: 11px;
-    font-weight: 600;
-    color: #9aa6b4;
-    background: rgba(5, 6, 8, 0.72);
-    padding: 2px 6px;
-    border-radius: 4px;
-    pointer-events: none;
-  }
-  canvas {
-    display: block;
-    width: 100%;
-    height: __CANVAS_HEIGHT__px;
-  }
-</style>
-</head>
-<body>
-<div class="wrap">
+_PREVIEW_HTML = """
+<div class="wrap" id="live-preview-root">
   <div class="toolbar">
     <button id="btnPlay" class="btn btn-primary" type="button">Play</button>
     <button id="btnReset" class="btn" type="button">Reset</button>
@@ -316,55 +478,109 @@ def render_live_preview_html(
     <span id="speedLbl" class="speed-lbl">1x</span>
     <button id="btnFaster" class="btn" type="button">&gt;&gt;</button>
     <div class="scrubber-wrap">
-      <input id="scrubber" type="range" min="0" max="__MAX_IDX__" value="0" step="1" />
-      <span id="timeReadout" class="time-readout">0.00s / __TOTAL_DUR__s</span>
+      <input id="scrubber" type="range" min="0" max="0" value="0" step="1" />
+      <span id="timeReadout" class="time-readout">0.00s / 0.00s</span>
     </div>
   </div>
   <div class="canvases">
-    <div class="panel">
-      <div class="panel-title">Live Recipe Simulation (Chamber Frame)</div>
-      <canvas id="chamberCanvas"></canvas>
+    <div class="section-card">
+      <div class="panel">
+        <div class="panel-title">Live Recipe Simulation (Chamber Frame)</div>
+        <canvas id="chamberCanvas"></canvas>
+      </div>
+      <div class="card-footer">
+        <button id="btnGenVideo" class="btn" type="button">Generate video (.mp4)</button>
+        <span id="videoMeta" class="footer-meta">Film: ON · 1x</span>
+      </div>
     </div>
-    <div class="panel">
-      <div class="panel-title">Live Moving Pattern (Wafer Frame)</div>
-      <canvas id="patternCanvas"></canvas>
+    <div class="section-card">
+      <div class="panel">
+        <div class="panel-title">Live Moving Pattern (Wafer Frame)</div>
+        <canvas id="patternCanvas"></canvas>
+      </div>
+      <div class="card-footer">
+        <button id="btnGenPatternPng" class="btn" type="button">Generate moving pattern (.png)</button>
+        <span id="patternMeta" class="footer-meta">Final Coverage: 0.0%</span>
+      </div>
     </div>
   </div>
 </div>
+"""
 
-<script>
-(function() {
-  const DATA = __PAYLOAD_JSON__;
-  const F = DATA.frames || {};
+_PREVIEW_CORE_JS = """
+function initLivePreview(rootEl, DATA, opts) {
+  opts = opts || {};
+  const F = (DATA && DATA.frames) || {};
   const times = F.t || [0];
   const N = times.length;
-  const totalDur = Math.max(0, Number(DATA.total_duration_s || 0));
-  const wafer = DATA.wafer || { radius_mm: 150, notch_depth_mm: 15, notch_half_width_mm: 7.5 };
-  const arms = DATA.arms || [];
+  const totalDur = Math.max(0, Number((DATA && DATA.total_duration_s) || 0));
+  const wafer = (DATA && DATA.wafer) || { radius_mm: 150, notch_depth_mm: 15, notch_half_width_mm: 7.5 };
+  const arms = (DATA && DATA.arms) || [];
+  const heightPx = Math.max(240, Number(opts.canvasHeightPx || 410));
+  rootEl.style.setProperty("--canvas-height", `${heightPx}px`);
 
   const SPEEDS = [0.25, 0.5, 1.0, 2.0, 4.0];
   let speedIdx = 2;
+  if (typeof opts.initialSpeed === "number" && Number.isFinite(opts.initialSpeed)) {
+    let bestIdx = 2;
+    let bestDiff = Infinity;
+    for (let i = 0; i < SPEEDS.length; i++) {
+      const d = Math.abs(SPEEDS[i] - opts.initialSpeed);
+      if (d < bestDiff) {
+        bestDiff = d;
+        bestIdx = i;
+      }
+    }
+    speedIdx = bestIdx;
+  }
+
   let playing = false;
-  let showFilm = true;
+  let disposed = false;
+  let showFilm = (opts.initialShowFilm !== undefined) ? Boolean(opts.initialShowFilm) : true;
   let curTime = 0;
   let curIdx = 0;
   let lastRafTs = null;
+  let rafId = null;
 
-  const btnPlay = document.getElementById("btnPlay");
-  const btnReset = document.getElementById("btnReset");
-  const btnToggleFilm = document.getElementById("btnToggleFilm");
-  const btnSlower = document.getElementById("btnSlower");
-  const btnFaster = document.getElementById("btnFaster");
-  const speedLbl = document.getElementById("speedLbl");
-  const scrubber = document.getElementById("scrubber");
-  const timeReadout = document.getElementById("timeReadout");
-  const chamberCanvas = document.getElementById("chamberCanvas");
-  const patternCanvas = document.getElementById("patternCanvas");
+  const btnPlay = rootEl.querySelector("#btnPlay");
+  const btnReset = rootEl.querySelector("#btnReset");
+  const btnToggleFilm = rootEl.querySelector("#btnToggleFilm");
+  const btnSlower = rootEl.querySelector("#btnSlower");
+  const btnFaster = rootEl.querySelector("#btnFaster");
+  const btnGenVideo = rootEl.querySelector("#btnGenVideo");
+  const btnGenPatternPng = rootEl.querySelector("#btnGenPatternPng");
+  const videoMeta = rootEl.querySelector("#videoMeta");
+  const patternMeta = rootEl.querySelector("#patternMeta");
+  const speedLbl = rootEl.querySelector("#speedLbl");
+  const scrubber = rootEl.querySelector("#scrubber");
+  const timeReadout = rootEl.querySelector("#timeReadout");
+  const chamberCanvas = rootEl.querySelector("#chamberCanvas");
+  const patternCanvas = rootEl.querySelector("#patternCanvas");
+  const canvasesWrap = rootEl.querySelector(".canvases");
   const ctxC = chamberCanvas.getContext("2d");
   const ctxP = patternCanvas.getContext("2d");
 
+  function syncFooterMeta() {
+    if (videoMeta) {
+      videoMeta.textContent = `Film: ${showFilm ? "ON" : "OFF"} · ${SPEEDS[speedIdx]}x`;
+    }
+    if (patternMeta) {
+      const covArr = Array.isArray(F.cov) ? F.cov : [];
+      const finalCov = covArr.length > 0 ? Number(covArr[covArr.length - 1] || 0) : 0;
+      patternMeta.textContent = `Final Coverage: ${finalCov.toFixed(1)}%`;
+    }
+  }
+
+  scrubber.max = String(Math.max(0, N - 1));
+  scrubber.value = "0";
+  btnPlay.textContent = "Play";
+  btnToggleFilm.textContent = showFilm ? "Hide Film" : "Show Film";
+  btnToggleFilm.classList.toggle("btn-primary", showFilm);
+  speedLbl.textContent = `${SPEEDS[speedIdx]}x`;
+  syncFooterMeta();
+
   // Precomputed continuum thin-film uint8 keyframes from backend ContinuumFilmSolver
-  const FILM = DATA.film || null;
+  const FILM = (DATA && DATA.film) || null;
   const filmGn = FILM ? Math.max(1, Number(FILM.gn || 80)) : 1;
   const filmTimes = (FILM && Array.isArray(FILM.times)) ? FILM.times : [];
   const filmAngs = (FILM && Array.isArray(FILM.angs)) ? FILM.angs : [];
@@ -503,7 +719,7 @@ def render_live_preview_html(
       return {
         t: 0, proc: 1, state: "", step: "", pt: 0, pd: 0,
         rpm: 0, ang: 0, arm: 0, spray: 0, flow: 0, evap: 0, visc: 1.0, dens: 998.0,
-        cx: null, cy: null, wx: null, wy: null
+        cx: null, cy: null, wx: null, wy: null, cov: 0.0
       };
     }
     const tClamped = Math.max(times[0], Math.min(times[N - 1], t));
@@ -540,6 +756,10 @@ def render_live_preview_html(
     const pt0 = Number(F.pt[i0] || 0);
     const pt1 = Number(F.pt[i1] || 0);
     const pt = (sameProc && F.state[i0] === F.state[i1]) ? (pt0 + (pt1 - pt0) * u) : pt0;
+
+    const cov0 = Number((F.cov && F.cov[i0]) || 0);
+    const cov1 = Number((F.cov && F.cov[i1]) || 0);
+    const cov = cov0 + (cov1 - cov0) * u;
 
     let cx = F.cx[i0] !== null ? Number(F.cx[i0]) : null;
     let cy = F.cy[i0] !== null ? Number(F.cy[i0]) : null;
@@ -580,7 +800,8 @@ def render_live_preview_html(
       cx,
       cy,
       wx,
-      wy
+      wy,
+      cov
     };
   }
 
@@ -919,6 +1140,7 @@ def render_live_preview_html(
     ctxP.fillStyle = "#eef4fa";
     ctxP.fillText("Moving Pattern (Wafer Frame)", 12 * dpr, 20 * dpr);
     ctxP.fillText(`r = ${rNozText}`, 12 * dpr, 36 * dpr);
+    ctxP.fillText(`Nozzle Coverage: ${Number(s.cov || 0).toFixed(1)}%`, 12 * dpr, 52 * dpr);
   }
 
   function updateUI(idx, tOverride) {
@@ -931,8 +1153,9 @@ def render_live_preview_html(
   }
 
   function tick(ts) {
-    if (!playing) {
+    if (disposed || !playing) {
       lastRafTs = null;
+      rafId = null;
       return;
     }
     if (lastRafTs === null) lastRafTs = ts;
@@ -949,16 +1172,21 @@ def render_live_preview_html(
       playing = false;
       btnPlay.textContent = "Play";
       lastRafTs = null;
+      rafId = null;
       return;
     }
-    requestAnimationFrame(tick);
+    rafId = requestAnimationFrame(tick);
   }
 
-  btnPlay.addEventListener("click", function() {
+  function onPlayClick() {
     if (N <= 1 || totalDur <= 0) return;
     if (playing) {
       playing = false;
       btnPlay.textContent = "Play";
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
     } else {
       if (curTime >= totalDur - 1e-4) {
         curTime = 0;
@@ -966,47 +1194,263 @@ def render_live_preview_html(
       playing = true;
       btnPlay.textContent = "Pause";
       lastRafTs = null;
-      requestAnimationFrame(tick);
+      rafId = requestAnimationFrame(tick);
     }
-  });
+  }
+  btnPlay.addEventListener("click", onPlayClick);
 
-  btnReset.addEventListener("click", function() {
+  function onResetClick() {
     playing = false;
     btnPlay.textContent = "Play";
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
     curTime = 0;
     updateUI(0, 0);
-  });
+  }
+  btnReset.addEventListener("click", onResetClick);
 
-  btnToggleFilm.addEventListener("click", function() {
+  function onToggleFilmClick() {
     showFilm = !showFilm;
     btnToggleFilm.textContent = showFilm ? "Hide Film" : "Show Film";
     btnToggleFilm.classList.toggle("btn-primary", showFilm);
+    syncFooterMeta();
     updateUI(curIdx, curTime);
-  });
+  }
+  btnToggleFilm.addEventListener("click", onToggleFilmClick);
 
-  btnSlower.addEventListener("click", function() {
+  function onSlowerClick() {
     speedIdx = Math.max(0, speedIdx - 1);
     speedLbl.textContent = `${SPEEDS[speedIdx]}x`;
-  });
+    syncFooterMeta();
+  }
+  btnSlower.addEventListener("click", onSlowerClick);
 
-  btnFaster.addEventListener("click", function() {
+  function onFasterClick() {
     speedIdx = Math.min(SPEEDS.length - 1, speedIdx + 1);
     speedLbl.textContent = `${SPEEDS[speedIdx]}x`;
-  });
+    syncFooterMeta();
+  }
+  btnFaster.addEventListener("click", onFasterClick);
 
-  scrubber.addEventListener("input", function() {
+  function onGenVideoClick() {
+    if (typeof opts.onAction === "function") {
+      opts.onAction({
+        type: "generate_video",
+        show_film: showFilm,
+        speed: SPEEDS[speedIdx]
+      });
+    }
+  }
+  if (btnGenVideo) {
+    btnGenVideo.addEventListener("click", onGenVideoClick);
+  }
+
+  function onGenPatternPngClick() {
+    if (typeof opts.onAction === "function") {
+      opts.onAction({
+        type: "generate_pattern_png",
+        show_film: showFilm,
+        speed: SPEEDS[speedIdx]
+      });
+    }
+  }
+  if (btnGenPatternPng) {
+    btnGenPatternPng.addEventListener("click", onGenPatternPngClick);
+  }
+
+  function onScrubberInput() {
     playing = false;
     btnPlay.textContent = "Play";
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
     const idx = Math.max(0, Math.min(N - 1, Number(scrubber.value || 0)));
     curTime = Number(times[idx] || 0);
     updateUI(idx, curTime);
-  });
+  }
+  scrubber.addEventListener("input", onScrubberInput);
 
-  window.addEventListener("resize", function() {
+  function onResize() {
     updateUI(curIdx, curTime);
-  });
+  }
+  window.addEventListener("resize", onResize);
+
+  let ro = null;
+  if (typeof ResizeObserver !== "undefined" && canvasesWrap) {
+    ro = new ResizeObserver(function() {
+      updateUI(curIdx, curTime);
+    });
+    ro.observe(canvasesWrap);
+  }
 
   updateUI(0, 0);
+
+  return function cleanup() {
+    disposed = true;
+    playing = false;
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (ro) {
+      ro.disconnect();
+      ro = null;
+    }
+    window.removeEventListener("resize", onResize);
+    btnPlay.removeEventListener("click", onPlayClick);
+    btnReset.removeEventListener("click", onResetClick);
+    btnToggleFilm.removeEventListener("click", onToggleFilmClick);
+    btnSlower.removeEventListener("click", onSlowerClick);
+    btnFaster.removeEventListener("click", onFasterClick);
+    if (btnGenVideo) {
+      btnGenVideo.removeEventListener("click", onGenVideoClick);
+    }
+    if (btnGenPatternPng) {
+      btnGenPatternPng.removeEventListener("click", onGenPatternPngClick);
+    }
+    scrubber.removeEventListener("input", onScrubberInput);
+  };
+}
+"""
+
+_COMPONENT_JS = (
+    _PREVIEW_CORE_JS
+    + """
+export default function(component) {
+  const { data, setTriggerValue, parentElement } = component;
+  if (typeof parentElement._eosLivePreviewCleanup === "function") {
+    parentElement._eosLivePreviewCleanup();
+    parentElement._eosLivePreviewCleanup = null;
+  }
+  const dl = data && data.pending_download;
+  if (dl && dl.nonce && dl.data_b64 && parentElement._eosLastDownloadNonce !== dl.nonce) {
+    parentElement._eosLastDownloadNonce = dl.nonce;
+    try {
+      const bin = atob(dl.data_b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: dl.mime || "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = dl.filename || "download";
+      link.style.display = "none";
+      parentElement.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+    } catch (_err) {
+      // Ignore browser download fallback errors
+    }
+  }
+  const root = parentElement.querySelector("#live-preview-root");
+  if (!root || !data || !data.payload) {
+    return;
+  }
+  function emitAction(payload) {
+    const nonce = Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+    setTriggerValue("action", Object.assign({}, payload, { nonce: nonce }));
+  }
+  const cleanup = initLivePreview(root, data.payload, {
+    initialShowFilm: data.initial_show_film,
+    initialSpeed: data.initial_speed,
+    canvasHeightPx: data.canvas_height_px,
+    onAction: emitAction
+  });
+  parentElement._eosLivePreviewCleanup = cleanup;
+  return function() {
+    if (typeof parentElement._eosLivePreviewCleanup === "function") {
+      parentElement._eosLivePreviewCleanup();
+      parentElement._eosLivePreviewCleanup = null;
+    }
+  };
+}
+"""
+)
+
+
+def _get_live_preview_component() -> Any:
+    """Lazily register and return the singleton Streamlit v2 live preview component."""
+    global _LIVE_PREVIEW_COMPONENT
+    if _LIVE_PREVIEW_COMPONENT is None:
+        import streamlit as st
+
+        _LIVE_PREVIEW_COMPONENT = st.components.v2.component(
+            "eos_sim_live_preview",
+            html=_PREVIEW_HTML,
+            css=_PREVIEW_CSS,
+            js=_COMPONENT_JS,
+            isolate_styles=True,
+        )
+    return _LIVE_PREVIEW_COMPONENT
+
+
+def render_live_preview_component(
+    payload: dict[str, Any],
+    *,
+    initial_show_film: bool = True,
+    initial_speed: float = 1.0,
+    canvas_height_px: int = 410,
+    pending_download: dict[str, str] | None = None,
+    key: str = "live_preview_widget",
+) -> dict[str, Any] | None:
+    """Mount the interactive live preview v2 component and return any triggered export action."""
+    comp = _get_live_preview_component()
+    result = comp(
+        data={
+            "payload": payload,
+            "initial_show_film": bool(initial_show_film),
+            "initial_speed": float(initial_speed),
+            "canvas_height_px": max(240, int(canvas_height_px)),
+            "pending_download": pending_download,
+        },
+        on_action_change=lambda: None,
+        key=key,
+    )
+    action = getattr(result, "action", None)
+    return action if isinstance(action, dict) else None
+
+
+def render_live_preview_html(
+    payload: dict[str, Any],
+    *,
+    canvas_height_px: int = 410,
+) -> str:
+    """Render a self-contained 60 FPS HTML5 Canvas widget for chamber simulation and Moving Pattern."""
+    payload_json = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+    height_px = max(240, canvas_height_px)
+
+    template = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: #e6edf3;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }
+__PREVIEW_CSS__
+</style>
+</head>
+<body>
+__PREVIEW_HTML__
+<script>
+(function() {
+__PREVIEW_CORE_JS__
+  const DATA = __PAYLOAD_JSON__;
+  const rootEl = document.getElementById("live-preview-root");
+  if (rootEl) {
+    initLivePreview(rootEl, DATA, { canvasHeightPx: __CANVAS_HEIGHT__ });
+  }
 })();
 </script>
 </body>
@@ -1014,8 +1458,9 @@ def render_live_preview_html(
 """
 
     return (
-        template.replace("__CANVAS_HEIGHT__", str(height_px))
-        .replace("__MAX_IDX__", str(max_idx))
-        .replace("__TOTAL_DUR__", f"{total_dur:.2f}")
+        template.replace("__PREVIEW_CSS__", _PREVIEW_CSS)
+        .replace("__PREVIEW_HTML__", _PREVIEW_HTML)
+        .replace("__PREVIEW_CORE_JS__", _PREVIEW_CORE_JS)
+        .replace("__CANVAS_HEIGHT__", str(height_px))
         .replace("__PAYLOAD_JSON__", payload_json)
     )

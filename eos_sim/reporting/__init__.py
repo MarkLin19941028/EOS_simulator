@@ -45,6 +45,10 @@ from eos_sim.reporting.export import (
     render_pre_summary_png,
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobSnapshot, JobStatus
+from eos_sim.reporting.live_export import (
+    render_live_moving_pattern_png,
+    render_live_preview_video_mp4,
+)
 from eos_sim.reporting.video_stream import (
     StreamingChargingVideoWriter,
     StreamingEtchingVideoWriter,
@@ -102,6 +106,8 @@ __all__ = [
     "render_charging_summary_png",
     "render_etching_summary_png",
     "render_film_summary_png",
+    "render_live_moving_pattern_png",
+    "render_live_preview_video_mp4",
     "render_moving_pattern_png",
     "render_pre_summary_png",
     "run_batch_export",

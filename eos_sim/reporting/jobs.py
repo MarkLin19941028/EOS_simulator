@@ -85,6 +85,7 @@ def _run_simulation_worker(
     video_frame_size: tuple[int, int] = (720, 720),
     video_vmax_um: float = 100.0,
     record_keyframes: bool = True,
+    track_chemistry: bool = True,
     progress_file_path: str | None = None,
     enable_etching: bool = False,
     output_etching_video_path: str | None = None,
@@ -190,6 +191,9 @@ def _run_simulation_worker(
                     last_prog_write = now
 
         need_callback = (film_writer is not None) or (prog_path is not None)
+        effective_track_chemistry = bool(
+            track_chemistry or enable_etching or output_etching_video_path is not None
+        )
         return run_simulation(
             recipe,
             machine_config,
@@ -200,6 +204,7 @@ def _run_simulation_worker(
             initial_freshness=initial_freshness,
             frame_callback=_on_frame if need_callback else None,
             record_keyframes=record_keyframes,
+            track_chemistry=effective_track_chemistry,
         )
 
 
@@ -237,6 +242,7 @@ class BackgroundJobManager:
         video_frame_size: tuple[int, int] = (720, 720),
         video_vmax_um: float = 100.0,
         record_keyframes: bool = True,
+        track_chemistry: bool = True,
         enable_etching: bool = False,
         output_etching_video_path: str | Path | None = None,
         etching_video_vmax: float | None = None,
@@ -275,6 +281,7 @@ class BackgroundJobManager:
             video_frame_size=video_frame_size,
             video_vmax_um=video_vmax_um,
             record_keyframes=record_keyframes,
+            track_chemistry=track_chemistry,
             progress_file_path=str(progress_path),
             enable_etching=enable_etching,
             output_etching_video_path=str(etch_vid_path) if etch_vid_path is not None else None,

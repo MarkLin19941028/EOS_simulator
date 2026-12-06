@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 import cv2
+import numpy as np
 import pytest
 
 from eos_sim.core.config import SimConfig
@@ -19,11 +20,16 @@ from eos_sim.reporting.export import (
     export_time_series_csv,
     render_film_summary_png,
 )
+from eos_sim.reporting.live_export import (
+    render_live_moving_pattern_png,
+    render_live_preview_video_mp4,
+)
 from eos_sim.reporting.video_stream import (
     StreamingFilmVideoWriter,
     export_simulation_video,
     write_keyframes_to_mp4,
 )
+from eos_sim.ui.live_preview import build_live_preview_payload
 
 
 def _sample_recipe() -> Recipe:
@@ -169,3 +175,99 @@ class TestStreamingVideoExport:
             assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == len(sample_result.keyframes)
         finally:
             cap.release()
+
+
+class TestLivePreviewExports:
+    def test_render_live_preview_video_mp4_respects_film_toggle_and_speed(
+        self, tmp_path: Path
+    ) -> None:
+        cfg = SimConfig(grid_resolution=48, output_fps=15.0)
+        payload = build_live_preview_payload(
+            _sample_recipe(),
+            MachineConfig.eos(),
+            cfg,
+            include_film=True,
+            preview_grid_resolution=32,
+        )
+
+        mp4_film = render_live_preview_video_mp4(
+            tmp_path / "live_film_1x.mp4",
+            payload,
+            show_film=True,
+            playback_speed=1.0,
+            output_fps=15.0,
+            frame_size=(640, 480),
+        )
+        mp4_nofilm = render_live_preview_video_mp4(
+            tmp_path / "live_nofilm_1x.mp4",
+            payload,
+            show_film=False,
+            playback_speed=1.0,
+            output_fps=15.0,
+            frame_size=(640, 480),
+        )
+        mp4_fast = render_live_preview_video_mp4(
+            tmp_path / "live_film_2x.mp4",
+            payload,
+            show_film=True,
+            playback_speed=2.0,
+            output_fps=15.0,
+            frame_size=(640, 480),
+        )
+
+        for p in (mp4_film, mp4_nofilm, mp4_fast):
+            assert p.exists() and p.stat().st_size > 0
+
+        def _read_info(p: Path) -> tuple[int, int, int, np.ndarray]:
+            cap = cv2.VideoCapture(str(p))
+            try:
+                assert cap.isOpened()
+                n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                frames_read = []
+                while True:
+                    ok, fr = cap.read()
+                    if not ok:
+                        break
+                    frames_read.append(fr)
+                assert len(frames_read) >= 2
+                mid_frame = frames_read[len(frames_read) // 2]
+                return n_frames, w, h, mid_frame
+            finally:
+                cap.release()
+
+        n1, w1, h1, mid_film = _read_info(mp4_film)
+        n_nf, _, _, mid_nofilm = _read_info(mp4_nofilm)
+        n2, _, _, _ = _read_info(mp4_fast)
+
+        assert (w1, h1) == (640, 480)
+        assert n1 == n_nf
+        assert n2 < n1
+        # Film overlay visibly changes wafer disc pixels relative to hidden film
+        assert float(np.mean(np.abs(mid_film.astype(np.float32) - mid_nofilm.astype(np.float32)))) > 0.5
+
+    def test_render_live_moving_pattern_png(self, tmp_path: Path) -> None:
+        cfg = SimConfig(grid_resolution=48, nozzle_impact_radius_mm=5.0)
+        payload = build_live_preview_payload(
+            _sample_recipe(),
+            MachineConfig.eos(),
+            cfg,
+            include_film=False,
+        )
+        png_path = render_live_moving_pattern_png(
+            tmp_path / "live_pattern.png",
+            payload,
+            image_size=(640, 480),
+        )
+        assert png_path.exists()
+        assert png_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+        img = cv2.imread(str(png_path))
+        assert img is not None
+        assert img.shape == (480, 640, 3)
+        # Dark #050608 corner background -> BGR (8, 6, 5)
+        assert np.all(img[470, 630] == np.array([8, 6, 5], dtype=np.uint8))
+        # Cyan #4ce8ff wafer rim / trajectory pixels -> BGR (255, 232, 76)
+        cyan_mask = (img[:, :, 0] > 200) & (img[:, :, 1] > 180) & (img[:, :, 2] < 120)
+        assert int(np.count_nonzero(cyan_mask)) > 100

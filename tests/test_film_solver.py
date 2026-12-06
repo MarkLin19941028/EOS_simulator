@@ -13,6 +13,8 @@ from eos_sim.physics.film_solver import (
     ContinuumFilmSolver,
     FilmSolverState,
     _advance_film_cfl_kernel,
+    _advance_film_h_only_cfl_kernel,
+    _advance_film_h_only_cfl_kernel_serial,
     _effective_leveling_gravity,
 )
 from eos_sim.physics.radial import build_wafer_grid
@@ -184,10 +186,12 @@ class TestMassConservationAndPhysicsInvariants:
 
     def test_face_based_serial_and_height_only_kernels_match_parallel_kernel(self) -> None:
         g_par = build_wafer_grid(resolution=56, wafer_radius_m=0.15)
+        g_par_ho = build_wafer_grid(resolution=56, wafer_radius_m=0.15)
         g_ser = build_wafer_grid(resolution=56, wafer_radius_m=0.15)
         g_ho = build_wafer_grid(resolution=56, wafer_radius_m=0.15)
         cfg_si = SimConfig(grid_resolution=56).to_si()
         s_par = ContinuumFilmSolver(grid=g_par, sim_config_si=cfg_si)
+        s_par_ho = ContinuumFilmSolver(grid=g_par_ho, sim_config_si=cfg_si)
         s_ser = ContinuumFilmSolver(grid=g_ser, sim_config_si=cfg_si)
         s_ho = ContinuumFilmSolver(grid=g_ho, sim_config_si=cfg_si)
 
@@ -199,7 +203,7 @@ class TestMassConservationAndPhysicsInvariants:
         eff_evap = fluid.evaporation_rate_m_s * (1.0 + cfg_si.rpm_evap_coeff * abs(omega))
 
         for _ in range(8):
-            _advance_film_cfl_kernel(
+            inj_p, spun_p, evap_p, steps_p = _advance_film_cfl_kernel(
                 s_par.h,
                 s_par.c,
                 s_par._h_buf,
@@ -223,6 +227,31 @@ class TestMassConservationAndPhysicsInvariants:
                 float(nozzle_pos_m[1]),
                 cfg_si.nozzle_impact_radius_m,
             )
+            inj_pho, spun_pho, evap_pho, steps_pho = _advance_film_h_only_cfl_kernel(
+                s_par_ho.h,
+                s_par_ho._h_buf,
+                s_par_ho._weights_buf,
+                g_par_ho.x_m,
+                g_par_ho.y_m,
+                g_par_ho.wafer_mask,
+                g_par_ho.dx_m,
+                0.05,
+                cfg_si.cfl_max,
+                fluid.density_kg_m3,
+                fluid.viscosity_pa_s,
+                omega,
+                g_eff,
+                cfg_si.leveling_coeff,
+                eff_evap,
+                q_m3_s,
+                float(nozzle_pos_m[0]),
+                float(nozzle_pos_m[1]),
+                cfg_si.nozzle_impact_radius_m,
+            )
+            assert steps_pho == steps_p
+            assert inj_pho == pytest.approx(inj_p, rel=1e-12, abs=1e-15)
+            assert spun_pho == pytest.approx(spun_p, rel=1e-12, abs=1e-15)
+            assert evap_pho == pytest.approx(evap_p, rel=1e-12, abs=1e-15)
             s_ser.step(
                 0.05,
                 omega,
@@ -245,3 +274,30 @@ class TestMassConservationAndPhysicsInvariants:
         assert np.allclose(s_ser.h, s_par.h, rtol=1e-12, atol=1e-15)
         assert np.allclose(s_ser.c, s_par.c, rtol=1e-12, atol=1e-15)
         assert np.allclose(s_ho.h, s_ser.h, rtol=1e-12, atol=1e-15)
+        assert np.allclose(s_par_ho.h, s_par.h, rtol=1e-12, atol=1e-15)
+
+    def test_high_resolution_height_only_step_matches_chemistry_step(self) -> None:
+        g1 = build_wafer_grid(resolution=160, wafer_radius_m=0.15)
+        g2 = build_wafer_grid(resolution=160, wafer_radius_m=0.15)
+        cfg_si = SimConfig(grid_resolution=160).to_si()
+        s_chem = ContinuumFilmSolver(grid=g1, sim_config_si=cfg_si, initial_thickness_m=um_to_m(25.0))
+        s_honly = ContinuumFilmSolver(grid=g2, sim_config_si=cfg_si, initial_thickness_m=um_to_m(25.0))
+
+        fluid = FluidProperties.diw().to_si()
+        q_m3_s = ml_per_min_to_m3_per_s(1500.0)
+        omega = rpm_to_rad_per_s(300.0, "ccw")
+        nozzle_pos_m = np.array([0.05, 0.0], dtype=np.float64)
+
+        s_chem.step(0.05, omega, fluid, q_m3_s, nozzle_pos_m, track_chemistry=True, update_derived=False)
+        s_honly.step(0.05, omega, fluid, q_m3_s, nozzle_pos_m, track_chemistry=False, update_derived=False)
+
+        assert s_honly.substeps_taken == s_chem.substeps_taken
+        assert np.allclose(s_honly.h, s_chem.h, rtol=1e-12, atol=1e-15)
+        assert s_honly.injected_volume_m3 == pytest.approx(s_chem.injected_volume_m3, rel=1e-12)
+        assert s_honly.spun_off_volume_m3 == pytest.approx(s_chem.spun_off_volume_m3, rel=1e-12)
+        assert s_honly.evaporated_volume_m3 == pytest.approx(s_chem.evaporated_volume_m3, rel=1e-12)
+
+        total_in = s_honly.initial_volume_m3 + s_honly.injected_volume_m3
+        expected_rem = total_in - s_honly.spun_off_volume_m3 - s_honly.evaporated_volume_m3
+        rel_err = abs(expected_rem - s_honly.remaining_volume_m3) / total_in
+        assert rel_err < 1e-12
