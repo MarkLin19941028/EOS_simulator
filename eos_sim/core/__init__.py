@@ -25,12 +25,15 @@ from eos_sim.core.models import (
 )
 from eos_sim.core.recipe_io import (
     LoadedRecipeBundle,
+    format_legacy_recipe_text,
     load_legacy_recipe,
     load_machine_config_json,
     load_recipe_json,
     parse_legacy_recipe_text,
+    save_legacy_recipe_txt,
     save_machine_config_json,
     save_recipe_json,
+    serialize_recipe_json,
 )
 from eos_sim.core.units import (
     SpinDirection,
@@ -79,6 +82,7 @@ __all__ = [
     "WaferGeometry",
     "WaferGeometrySI",
     "build_kinematics_timeline",
+    "format_legacy_recipe_text",
     "load_legacy_recipe",
     "load_machine_config_json",
     "load_recipe_json",
@@ -100,7 +104,9 @@ __all__ = [
     "per_mm_to_per_m",
     "rad_per_s_to_rpm",
     "rpm_to_rad_per_s",
+    "save_legacy_recipe_txt",
     "save_machine_config_json",
     "save_recipe_json",
+    "serialize_recipe_json",
     "um_to_m",
 ]

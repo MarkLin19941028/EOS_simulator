@@ -20,12 +20,15 @@ from eos_sim.core.models import (
 )
 from eos_sim.core.recipe_io import (
     LoadedRecipeBundle,
+    format_legacy_recipe_text,
     load_legacy_recipe,
     load_machine_config_json,
     load_recipe_json,
     parse_legacy_recipe_text,
+    save_legacy_recipe_txt,
     save_machine_config_json,
     save_recipe_json,
+    serialize_recipe_json,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -257,3 +260,122 @@ class TestV2JsonRoundTripAndHeadlessIsolation:
             check=False,
         )
         assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+class TestRecipeExportHelpers:
+    def test_serialize_recipe_json_matches_save_recipe_json(self, tmp_path: Path) -> None:
+        recipe = Recipe(
+            name="export_test",
+            spin_dir="cw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1200.0,
+                    total_duration_s=6.0,
+                    steps=[Step(pos=-50.0, speed=40.0), Step(pos=10.0, speed=60.0)],
+                    fluid=FluidProperties.ipa(),
+                )
+            ],
+        )
+        machine = MachineConfig.dns()
+        cfg = SimConfig(grid_resolution=150, edge_exclusion_mm=2.5)
+
+        text = serialize_recipe_json(recipe, machine_config=machine, sim_config=cfg)
+        out_path = tmp_path / "out.json"
+        save_recipe_json(out_path, recipe, machine_config=machine, sim_config=cfg)
+
+        assert out_path.read_text(encoding="utf-8") == text
+        loaded = load_recipe_json(out_path)
+        assert loaded.recipe == recipe
+        assert loaded.machine_config == machine
+        assert loaded.sim_config == cfg
+
+    def test_format_legacy_recipe_text_and_save_roundtrip(self, tmp_path: Path) -> None:
+        custom_fluid = FluidProperties(
+            name="CustomFluid",
+            viscosity_mpa_s=2.2,
+            surface_tension_mn_m=24.5,
+            evaporation_rate_um_s=4.0,
+            conductivity_s_m=1.2e-6,
+            relative_permittivity=21.0,
+        )
+        recipe = Recipe(
+            name="legacy_rt",
+            spin_dir="cw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1400.0,
+                    total_duration_s=8.5,
+                    start_from_center=True,
+                    spin_params=SpinParams(mode="Simple", rpm=450.0),
+                    steps=[Step(pos=-70.0, speed=25.0), Step(pos=15.0, speed=75.0)],
+                    fluid=custom_fluid,
+                ),
+                Process(
+                    arm_id=2,
+                    flow_rate_ml_min=900.0,
+                    total_duration_s=5.0,
+                    start_from_center=False,
+                    spin_params=SpinParams(mode="Speed Ramp", start_rpm=300.0, end_rpm=1200.0),
+                    steps=[Step(pos=-20.0, speed=50.0)],
+                    fluid=custom_fluid.copy(),
+                ),
+                Process(
+                    arm_id=0,
+                    flow_rate_ml_min=0.0,
+                    total_duration_s=10.0,
+                    start_from_center=False,
+                    spin_params=SpinParams(mode="Simple", rpm=1800.0),
+                    steps=[],
+                    fluid=custom_fluid.copy(),
+                ),
+            ],
+        )
+        machine = MachineConfig.eos().with_max_nozzle_speed(310.0, name="Custom")
+        cfg = SimConfig(
+            transition_arm_speed_ratio=0.75,
+            etching_saturation_thickness_um=3.5,
+            pre_defect_count=5000,
+            charging_efficiency=-2.5e-5,
+        )
+
+        txt = format_legacy_recipe_text(recipe, machine_config=machine, sim_config=cfg)
+        parsed = parse_legacy_recipe_text(txt, format_hint="txt", name="legacy_rt")
+
+        assert parsed.recipe.spin_dir == "cw"
+        assert parsed.machine_config.name == "Custom"
+        assert parsed.machine_config.max_nozzle_speed_mms == pytest.approx(310.0)
+        assert parsed.sim_config.transition_arm_speed_ratio == pytest.approx(0.75)
+        assert parsed.sim_config.etching_saturation_thickness_um == pytest.approx(3.5)
+        assert parsed.sim_config.pre_defect_count == 5000
+        assert parsed.sim_config.charging_efficiency == pytest.approx(-2.5e-5)
+
+        assert len(parsed.recipe.processes) == 3
+        p1, p2, p3 = parsed.recipe.processes
+        assert p1.arm_id == 1
+        assert p1.flow_rate_ml_min == pytest.approx(1400.0)
+        assert p1.total_duration_s == pytest.approx(8.5)
+        assert p1.start_from_center is True
+        assert p1.spin_params == SpinParams(mode="Simple", rpm=450.0)
+        assert p1.steps == [Step(pos=-70.0, speed=25.0), Step(pos=15.0, speed=75.0)]
+        assert p1.fluid.viscosity_mpa_s == pytest.approx(2.2)
+        assert p1.fluid.surface_tension_mn_m == pytest.approx(24.5)
+        assert p1.fluid.evaporation_rate_um_s == pytest.approx(4.0)
+        assert p1.fluid.conductivity_s_m == pytest.approx(1.2e-6)
+        assert p1.fluid.relative_permittivity == pytest.approx(21.0)
+
+        assert p2.arm_id == 2
+        assert p2.spin_params == SpinParams(mode="Speed Ramp", start_rpm=300.0, end_rpm=1200.0)
+        assert p2.steps == [Step(pos=-20.0, speed=50.0)]
+
+        assert p3.arm_id == 0
+        assert p3.flow_rate_ml_min == pytest.approx(0.0)
+        assert p3.steps == []
+
+        txt_path = tmp_path / "legacy_rt.txt"
+        save_legacy_recipe_txt(txt_path, recipe, machine_config=machine, sim_config=cfg)
+        loaded = load_legacy_recipe(txt_path)
+        assert loaded.recipe.name == "legacy_rt"
+        assert loaded.machine_config.max_nozzle_speed_mms == pytest.approx(310.0)
+        assert len(loaded.recipe.processes) == 3

@@ -7,7 +7,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
-from typing import Literal
+from typing import Any, Literal
 import uuid
 import zipfile
 
@@ -42,10 +42,11 @@ from eos_sim.core.models import (
 )
 from eos_sim.core.recipe_io import (
     LoadedRecipeBundle,
+    format_legacy_recipe_text,
     load_legacy_recipe,
     load_recipe_json,
     parse_legacy_recipe_text,
-    save_recipe_json,
+    serialize_recipe_json,
 )
 from eos_sim.physics.charging import ChargingResult
 from eos_sim.physics.etching import EtchingResult
@@ -87,6 +88,14 @@ from eos_sim.ui.live_preview import (
     build_live_preview_payload,
     render_live_preview_html,
 )
+from eos_sim.ui.process_strip import (
+    apply_process_strip_action,
+    render_process_strip,
+)
+from eos_sim.ui.sweep_steps_editor import (
+    apply_sweep_steps_update,
+    render_sweep_steps_editor,
+)
 from eos_sim.ui.plots import (
     build_calibration_fit_figure,
     build_calibration_history_figure,
@@ -103,7 +112,6 @@ from eos_sim.ui.plots import (
     build_radial_profile_figure,
     build_sensitivity_bar_figure,
     build_spin_dry_timeseries_figure,
-    build_sweep_steps_figure,
 )
 
 _REPO_POR_PATH = Path(__file__).resolve().parents[2] / "POR.txt"
@@ -139,6 +147,15 @@ def _sanitize_filename(name: str) -> str:
     return sanitize_output_name(name)
 
 
+def _consume_component_nonce(session_key: str, payload: dict[str, Any]) -> bool:
+    """Return True once per unique component trigger nonce and record it in session state."""
+    nonce = payload.get("nonce")
+    if nonce is not None and nonce == st.session_state.get(session_key):
+        return False
+    st.session_state[session_key] = nonce
+    return True
+
+
 def _default_bundle() -> tuple[Recipe, MachineConfig, SimConfig]:
     if _REPO_POR_PATH.exists():
         bundle = load_legacy_recipe(_REPO_POR_PATH)
@@ -164,6 +181,7 @@ def _set_active_bundle(recipe: Recipe, machine: MachineConfig, cfg: SimConfig) -
     st.session_state.recipe = recipe
     st.session_state.machine_config = machine
     st.session_state.sim_config = cfg
+    st.session_state.selected_process_idx = 0
     st.session_state.recipe_editor_rev = int(st.session_state.get("recipe_editor_rev", 0)) + 1
 
 
@@ -258,6 +276,12 @@ def _init_session_state() -> None:
         st.session_state.live_preview_auto_update = True
     if "live_preview_session_id" not in st.session_state:
         st.session_state.live_preview_session_id = uuid.uuid4().hex
+    if "selected_process_idx" not in st.session_state:
+        st.session_state.selected_process_idx = 0
+    if "last_process_strip_nonce" not in st.session_state:
+        st.session_state.last_process_strip_nonce = None
+    if "last_sweep_steps_nonce" not in st.session_state:
+        st.session_state.last_sweep_steps_nonce = None
 
 
 def _register_library_result(res: SimulationResult) -> str:
@@ -294,14 +318,14 @@ def _parse_uploaded_recipe_bytes(
     )
 
 
-def _sync_fluid_widget_keys(idx: int, fluid: FluidProperties) -> None:
+def _sync_fluid_widget_keys(idx: int, fluid: FluidProperties, rev: int) -> None:
     """Sync Streamlit widget keys when applying a FluidProperties preset."""
-    st.session_state[f"fvisc_{idx}"] = float(fluid.viscosity_mpa_s)
-    st.session_state[f"fst_{idx}"] = float(fluid.surface_tension_mn_m)
-    st.session_state[f"fevap_{idx}"] = float(fluid.evaporation_rate_um_s)
-    st.session_state[f"fdens_{idx}"] = float(fluid.density_kg_m3)
-    st.session_state[f"fcond_{idx}"] = float(fluid.conductivity_s_m)
-    st.session_state[f"feps_{idx}"] = float(fluid.relative_permittivity)
+    st.session_state[f"fvisc_{rev}_{idx}"] = float(fluid.viscosity_mpa_s)
+    st.session_state[f"fst_{rev}_{idx}"] = float(fluid.surface_tension_mn_m)
+    st.session_state[f"fevap_{rev}_{idx}"] = float(fluid.evaporation_rate_um_s)
+    st.session_state[f"fdens_{rev}_{idx}"] = float(fluid.density_kg_m3)
+    st.session_state[f"fcond_{rev}_{idx}"] = float(fluid.conductivity_s_m)
+    st.session_state[f"feps_{rev}_{idx}"] = float(fluid.relative_permittivity)
 
 
 def _render_live_preview_section(
@@ -451,47 +475,7 @@ def _render_live_preview_section(
             )
 
 
-@st.fragment
-def _render_sweep_steps_fragment(idx: int, rev: int) -> None:
-    """Isolated fragment for Nozzle Sweep Steps so table edits keep focus and never snap back."""
-    recipe: Recipe = st.session_state.recipe
-    if idx >= len(recipe.processes):
-        return
-    proc = recipe.processes[idx]
-    base_key = f"steps_base_{rev}_{idx}"
-    if base_key not in st.session_state:
-        st.session_state[base_key] = pd.DataFrame(
-            [{"pos": float(s.pos), "speed": float(s.speed)} for s in proc.steps]
-            or [{"pos": 0.0, "speed": 0.0}]
-        )
-
-    st.markdown("**Nozzle Sweep Steps (Arc % in [-100, 100], Speed % in [0, 100])**")
-    chart_slot = st.empty()
-    edited_df = st.data_editor(
-        st.session_state[base_key],
-        num_rows="dynamic",
-        key=f"steps_ed_{rev}_{idx}",
-        use_container_width=True,
-        column_config={
-            "pos": st.column_config.NumberColumn("pos", min_value=-100.0, max_value=100.0, step=1.0),
-            "speed": st.column_config.NumberColumn("speed", min_value=0.0, max_value=100.0, step=1.0),
-        },
-    )
-    new_steps: list[Step] = []
-    for _, row in edited_df.iterrows():
-        if pd.isna(row["pos"]) or pd.isna(row["speed"]):
-            continue
-        pos_c = max(-100.0, min(100.0, float(row["pos"])))
-        spd_c = max(0.0, min(100.0, float(row["speed"])))
-        new_steps.append(Step(pos=pos_c, speed=spd_c))
-    proc.steps = new_steps
-    chart_slot.plotly_chart(
-        build_sweep_steps_figure(proc.steps, process_index=idx),
-        use_container_width=True,
-    )
-
-
-def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
+def _render_process_controls(idx: int, proc: Process, *, compact: bool, rev: int) -> None:
     """Render process kinematics, spin, and fluid property controls."""
     if compact:
         p_c1, p_c2 = st.columns(2)
@@ -505,7 +489,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
             options=[0, 1, 2, 3],
             index=[0, 1, 2, 3].index(proc.arm_id),
             format_func=lambda a: "None (Dry Spin)" if a == 0 else f"Arm {a}",
-            key=f"arm_{idx}",
+            key=f"arm_{rev}_{idx}",
         )
     with p_c2:
         proc.flow_rate_ml_min = float(
@@ -515,7 +499,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
                 max_value=5000.0,
                 value=float(proc.flow_rate_ml_min if proc.arm_id != 0 else 0.0),
                 disabled=(proc.arm_id == 0),
-                key=f"flow_{idx}",
+                key=f"flow_{rev}_{idx}",
             )
         )
     with p_c3:
@@ -525,7 +509,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
                 min_value=0.1,
                 max_value=300.0,
                 value=float(proc.total_duration_s),
-                key=f"dur_{idx}",
+                key=f"dur_{rev}_{idx}",
             )
         )
     with p_c4:
@@ -533,7 +517,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
             "Start from Center",
             value=proc.start_from_center,
             disabled=(proc.arm_id == 0),
-            key=f"sfc_{idx}",
+            key=f"sfc_{rev}_{idx}",
         )
 
     s_c1, s_c2, s_c3 = st.columns(3)
@@ -542,7 +526,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
             "Spin Mode",
             options=["Simple", "Speed Ramp"],
             index=0 if proc.spin_params.mode == "Simple" else 1,
-            key=f"spin_mode_{idx}",
+            key=f"spin_mode_{rev}_{idx}",
         )
     if spin_mode == "Simple":
         with s_c2:
@@ -552,7 +536,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
                     min_value=0.0,
                     max_value=4000.0,
                     value=float(proc.spin_params.rpm),
-                    key=f"rpm_{idx}",
+                    key=f"rpm_{rev}_{idx}",
                 )
             )
         proc.spin_params = SpinParams(mode="Simple", rpm=rpm_val)
@@ -564,7 +548,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
                     min_value=0.0,
                     max_value=4000.0,
                     value=float(proc.spin_params.start_rpm),
-                    key=f"srpm_{idx}",
+                    key=f"srpm_{rev}_{idx}",
                 )
             )
         with s_c3:
@@ -574,7 +558,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
                     min_value=0.0,
                     max_value=4000.0,
                     value=float(proc.spin_params.end_rpm),
-                    key=f"erpm_{idx}",
+                    key=f"erpm_{rev}_{idx}",
                 )
             )
         proc.spin_params = SpinParams(mode="Speed Ramp", start_rpm=sr_val, end_rpm=er_val)
@@ -588,18 +572,18 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
         preset_choice = st.selectbox(
             "Fluid Preset",
             options=["DIW", "IPA", "DHF"],
-            key=f"fpreset_{idx}",
+            key=f"fpreset_{rev}_{idx}",
         )
     with p_btn:
         st.write("")
-        if st.button("Apply Fluid Preset", key=f"fapply_{idx}"):
+        if st.button("Apply Fluid Preset", key=f"fapply_{rev}_{idx}"):
             if preset_choice == "DIW":
                 proc.fluid = FluidProperties.diw()
             elif preset_choice == "IPA":
                 proc.fluid = FluidProperties.ipa()
             else:
                 proc.fluid = FluidProperties.dhf()
-            _sync_fluid_widget_keys(idx, proc.fluid)
+            _sync_fluid_widget_keys(idx, proc.fluid, rev)
             st.rerun()
 
     if compact:
@@ -615,7 +599,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
                 min_value=0.1,
                 max_value=50.0,
                 value=float(proc.fluid.viscosity_mpa_s),
-                key=f"fvisc_{idx}",
+                key=f"fvisc_{rev}_{idx}",
             )
         )
     with f_c2:
@@ -625,7 +609,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
                 min_value=1.0,
                 max_value=120.0,
                 value=float(proc.fluid.surface_tension_mn_m),
-                key=f"fst_{idx}",
+                key=f"fst_{rev}_{idx}",
             )
         )
     with f_c3:
@@ -635,7 +619,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
                 min_value=0.0,
                 max_value=100.0,
                 value=float(proc.fluid.evaporation_rate_um_s),
-                key=f"fevap_{idx}",
+                key=f"fevap_{rev}_{idx}",
             )
         )
     with f_c4:
@@ -645,7 +629,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
                 min_value=100.0,
                 max_value=3000.0,
                 value=float(proc.fluid.density_kg_m3),
-                key=f"fdens_{idx}",
+                key=f"fdens_{rev}_{idx}",
             )
         )
     with f_c5:
@@ -656,7 +640,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
                 max_value=10.0,
                 value=float(proc.fluid.conductivity_s_m),
                 format="%.2e",
-                key=f"fcond_{idx}",
+                key=f"fcond_{rev}_{idx}",
             )
         )
     with f_c6:
@@ -666,7 +650,7 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
                 min_value=1.0,
                 max_value=200.0,
                 value=float(proc.fluid.relative_permittivity),
-                key=f"feps_{idx}",
+                key=f"feps_{rev}_{idx}",
             )
         )
 
@@ -674,164 +658,206 @@ def _render_process_controls(idx: int, proc: Process, *, compact: bool) -> None:
 def _render_recipe_editor_page() -> None:
     st.header("Recipe & Machine Editor")
 
-    with st.expander("Import Legacy (.txt / .csv / POR.txt) or v2 JSON Recipe", expanded=False):
-        col_a, col_b = st.columns([2, 1])
-        with col_a:
+    with st.expander("Import / Export Recipe (v2 JSON / Legacy .txt / .csv)", expanded=False):
+        col_import, col_export = st.columns([1.6, 1.4])
+        with col_import:
             uploaded = st.file_uploader("Upload Recipe File", type=["txt", "csv", "json"])
-            if uploaded is not None and st.button("Apply Uploaded Recipe"):
-                bundle = _parse_uploaded_recipe_bytes(
-                    uploaded.name, uploaded.getvalue(), st.session_state.export_dir
-                )
-                _set_active_bundle(bundle.recipe, bundle.machine_config, bundle.sim_config)
-                st.success(f"Imported {uploaded.name}")
-                st.rerun()
-        with col_b:
-            if _REPO_POR_PATH.exists() and st.button("Reset to POR.txt"):
-                bundle = load_legacy_recipe(_REPO_POR_PATH)
-                _set_active_bundle(bundle.recipe, bundle.machine_config, bundle.sim_config)
-                st.success("Loaded POR.txt")
-                st.rerun()
+            b_imp, b_por = st.columns(2)
+            with b_imp:
+                if uploaded is not None and st.button("Apply Uploaded Recipe"):
+                    bundle = _parse_uploaded_recipe_bytes(
+                        uploaded.name, uploaded.getvalue(), st.session_state.export_dir
+                    )
+                    _set_active_bundle(bundle.recipe, bundle.machine_config, bundle.sim_config)
+                    st.success(f"Imported {uploaded.name}")
+                    st.rerun()
+            with b_por:
+                if _REPO_POR_PATH.exists() and st.button("Reset to POR.txt"):
+                    bundle = load_legacy_recipe(_REPO_POR_PATH)
+                    _set_active_bundle(bundle.recipe, bundle.machine_config, bundle.sim_config)
+                    st.success("Loaded POR.txt")
+                    st.rerun()
+        with col_export:
+            st.markdown("**Export Recipe**")
+            export_slot = st.container()
 
     recipe: Recipe = st.session_state.recipe
     machine: MachineConfig = st.session_state.machine_config
     cfg: SimConfig = st.session_state.sim_config
+    rev = int(st.session_state.get("recipe_editor_rev", 0))
 
     col1, col2, col3 = st.columns(3)
     with col1:
-        st.subheader("Tool / MachineConfig")
-        preset_options = ["EOS (250 mm/s)", "DNS (366 mm/s)", "Custom"]
-        current_idx = (
-            0 if abs(machine.max_nozzle_speed_mms - 250.0) < 0.5 else
-            1 if abs(machine.max_nozzle_speed_mms - 366.0) < 0.5 else 2
-        )
-        choice = st.selectbox("Machine Preset", preset_options, index=current_idx)
-        if choice.startswith("EOS"):
-            machine = MachineConfig.eos()
-        elif choice.startswith("DNS"):
-            machine = MachineConfig.dns()
-        else:
-            custom_spd = st.number_input(
-                "Max Nozzle Speed (mm/s)",
-                min_value=10.0,
-                max_value=1000.0,
-                value=float(machine.max_nozzle_speed_mms),
+        with st.expander("Tool / MachineConfig", expanded=False):
+            preset_options = ["EOS (250 mm/s)", "DNS (366 mm/s)", "Custom"]
+            current_idx = (
+                0 if abs(machine.max_nozzle_speed_mms - 250.0) < 0.5 else
+                1 if abs(machine.max_nozzle_speed_mms - 366.0) < 0.5 else 2
             )
-            machine = machine.with_max_nozzle_speed(custom_spd, name="Custom")
-        st.session_state.machine_config = machine
+            choice = st.selectbox(
+                "Machine Preset",
+                preset_options,
+                index=current_idx,
+                key=f"machine_preset_{rev}",
+            )
+            if choice.startswith("EOS"):
+                machine = MachineConfig.eos()
+            elif choice.startswith("DNS"):
+                machine = MachineConfig.dns()
+            else:
+                custom_spd = st.number_input(
+                    "Max Nozzle Speed (mm/s)",
+                    min_value=10.0,
+                    max_value=1000.0,
+                    value=float(machine.max_nozzle_speed_mms),
+                    key=f"custom_nozzle_spd_{rev}",
+                )
+                machine = machine.with_max_nozzle_speed(custom_spd, name="Custom")
+            st.session_state.machine_config = machine
 
     with col2:
-        st.subheader("Global Recipe Settings")
-        recipe.name = st.text_input("Recipe Name", value=recipe.name)
-        spin_dir_choice = st.selectbox(
-            "Spin Direction",
-            options=["ccw", "cw"],
-            index=0 if recipe.spin_dir == "ccw" else 1,
-        )
-        recipe.spin_dir = "ccw" if spin_dir_choice == "ccw" else "cw"
-        st.session_state.initial_film_um = st.number_input(
-            "Initial Film Thickness (um)",
-            min_value=0.0,
-            max_value=500.0,
-            value=float(st.session_state.initial_film_um),
-            step=1.0,
-        )
+        with st.expander("Global Recipe Settings", expanded=False):
+            recipe.name = st.text_input("Recipe Name", value=recipe.name, key=f"recipe_name_{rev}")
+            spin_dir_choice = st.selectbox(
+                "Spin Direction",
+                options=["ccw", "cw"],
+                index=0 if recipe.spin_dir == "ccw" else 1,
+                key=f"spin_dir_{rev}",
+            )
+            recipe.spin_dir = "ccw" if spin_dir_choice == "ccw" else "cw"
+            st.session_state.initial_film_um = st.number_input(
+                "Initial Film Thickness (um)",
+                min_value=0.0,
+                max_value=500.0,
+                value=float(st.session_state.initial_film_um),
+                step=1.0,
+                key=f"init_film_um_{rev}",
+            )
 
     with col3:
-        st.subheader("Solver & Physics Settings")
-        cfg.grid_resolution = st.number_input(
-            "Grid Resolution (N x N)",
-            min_value=30,
-            max_value=300,
-            value=cfg.grid_resolution,
-            step=10,
-        )
-        cfg.critical_dewetting_thickness_um = float(
-            st.number_input(
-                "Critical Dewetting h_crit (um)",
-                min_value=0.05,
-                max_value=50.0,
-                value=float(cfg.critical_dewetting_thickness_um),
-                step=0.5,
+        with st.expander("Solver & Physics Settings", expanded=False):
+            cfg.grid_resolution = st.number_input(
+                "Grid Resolution (N x N)",
+                min_value=30,
+                max_value=300,
+                value=cfg.grid_resolution,
+                step=10,
+                key=f"grid_res_{rev}",
             )
-        )
-        cfg.edge_exclusion_mm = float(
-            st.number_input(
-                "Edge Exclusion (mm)",
-                min_value=0.0,
-                max_value=20.0,
-                value=float(cfg.edge_exclusion_mm),
-                step=0.5,
+            cfg.critical_dewetting_thickness_um = float(
+                st.number_input(
+                    "Critical Dewetting h_crit (um)",
+                    min_value=0.05,
+                    max_value=50.0,
+                    value=float(cfg.critical_dewetting_thickness_um),
+                    step=0.5,
+                    key=f"h_crit_{rev}",
+                )
             )
-        )
-        cfg.keyframe_fps = float(
-            st.number_input(
-                "Keyframe FPS (Time Scrubber)",
-                min_value=1.0,
-                max_value=30.0,
-                value=float(cfg.keyframe_fps),
-                step=1.0,
+            cfg.edge_exclusion_mm = float(
+                st.number_input(
+                    "Edge Exclusion (mm)",
+                    min_value=0.0,
+                    max_value=20.0,
+                    value=float(cfg.edge_exclusion_mm),
+                    step=0.5,
+                    key=f"edge_excl_{rev}",
+                )
             )
-        )
-        st.session_state.sim_config = cfg
+            cfg.keyframe_fps = float(
+                st.number_input(
+                    "Keyframe FPS (Time Scrubber)",
+                    min_value=1.0,
+                    max_value=30.0,
+                    value=float(cfg.keyframe_fps),
+                    step=1.0,
+                    key=f"keyframe_fps_{rev}",
+                )
+            )
+            st.session_state.sim_config = cfg
 
     live_preview_slot = st.container()
 
     st.divider()
     st.subheader(f"Processes ({len(recipe.processes)})")
+    process_strip_slot = st.container()
 
-    c_add, c_rem, c_dl = st.columns([1, 1, 2])
-    with c_add:
-        if st.button("+ Add Process"):
-            recipe.processes.append(
-                Process(
-                    arm_id=0,
-                    flow_rate_ml_min=0.0,
-                    total_duration_s=5.0,
-                    spin_params=SpinParams(mode="Simple", rpm=1000.0),
-                    fluid=FluidProperties.ipa(),
-                )
+    selected_idx = (
+        0
+        if not recipe.processes
+        else max(0, min(int(st.session_state.get("selected_process_idx", 0)), len(recipe.processes) - 1))
+    )
+    st.session_state.selected_process_idx = selected_idx
+
+    if recipe.processes:
+        proc = recipe.processes[selected_idx]
+        arm_txt = "Dry Spin" if proc.arm_id == 0 else f"Arm {proc.arm_id}"
+        with st.container(border=True):
+            st.markdown(
+                f"**Process {selected_idx + 1} Details** — {arm_txt} · {proc.fluid.name} · {proc.total_duration_s:.1f}s"
             )
-            st.rerun()
-    with c_rem:
-        if len(recipe.processes) > 1 and st.button("- Remove Last Process"):
-            recipe.processes.pop()
-            popped_idx = len(recipe.processes)
-            rev_cur = int(st.session_state.get("recipe_editor_rev", 0))
-            st.session_state.pop(f"steps_base_{rev_cur}_{popped_idx}", None)
-            st.rerun()
-    with c_dl:
-        dl_path = save_recipe_json(
-            st.session_state.export_dir / "recipe_export.json",
-            recipe,
-            machine_config=machine,
-            sim_config=cfg,
-        )
-        st.download_button(
-            "Download Recipe (v2 JSON)",
-            data=dl_path.read_bytes(),
-            file_name=f"{_sanitize_filename(recipe.name)}.json",
-            mime="application/json",
-        )
-
-    for idx, proc in enumerate(recipe.processes):
-        with st.expander(
-            f"Process {idx + 1}: Arm {proc.arm_id} | {proc.fluid.name} | {proc.total_duration_s:.1f}s",
-            expanded=(idx == 0),
-        ):
             prev_arm_id = proc.arm_id
             if proc.arm_id != 0:
                 left_col, right_col = st.columns([1.25, 1.0], gap="medium")
                 with left_col:
-                    _render_process_controls(idx, proc, compact=True)
+                    _render_process_controls(selected_idx, proc, compact=True, rev=rev)
                 if proc.arm_id == 0:
                     st.rerun()
                 with right_col:
-                    rev_cur = int(st.session_state.get("recipe_editor_rev", 0))
-                    _render_sweep_steps_fragment(idx, rev_cur)
+                    st.markdown("**Nozzle Sweep Steps (Arc % in [-100, 100], Speed % in [0, 100])**")
+                    sweep_update = render_sweep_steps_editor(
+                        proc.steps,
+                        selected_idx,
+                        key=f"sweep_ed_{rev}_{selected_idx}",
+                    )
+                    if isinstance(sweep_update, dict) and _consume_component_nonce(
+                        "last_sweep_steps_nonce", sweep_update
+                    ):
+                        if apply_sweep_steps_update(proc, sweep_update):
+                            st.rerun()
             else:
-                _render_process_controls(idx, proc, compact=False)
+                _render_process_controls(selected_idx, proc, compact=False, rev=rev)
                 if prev_arm_id == 0 and proc.arm_id != 0:
+                    if not proc.steps:
+                        proc.steps = [Step(pos=0.0, speed=0.0)]
                     st.rerun()
+
+    with process_strip_slot:
+        strip_action = render_process_strip(recipe.processes, selected_idx)
+        if isinstance(strip_action, dict) and _consume_component_nonce(
+            "last_process_strip_nonce", strip_action
+        ):
+            new_sel, mutated = apply_process_strip_action(
+                recipe.processes, selected_idx, strip_action
+            )
+            st.session_state.selected_process_idx = new_sel
+            if mutated:
+                st.session_state.recipe_editor_rev = (
+                    int(st.session_state.get("recipe_editor_rev", 0)) + 1
+                )
+            st.rerun()
+
+    with export_slot:
+        safe_recipe_name = _sanitize_filename(recipe.name)
+        st.download_button(
+            "Export Recipe (v2 JSON)",
+            data=serialize_recipe_json(recipe, machine_config=machine, sim_config=cfg).encode("utf-8"),
+            file_name=f"{safe_recipe_name}.json",
+            mime="application/json",
+            key="btn_export_recipe_json",
+            width="stretch",
+        )
+        st.download_button(
+            "Export Legacy Recipe (.txt)",
+            data=format_legacy_recipe_text(recipe, machine_config=machine, sim_config=cfg).encode("utf-8"),
+            file_name=f"{safe_recipe_name}.txt",
+            mime="text/plain",
+            key="btn_export_recipe_txt",
+            width="stretch",
+        )
+        st.caption(
+            "v2 JSON preserves per-process fluids and full solver config; .txt exports legacy POR.txt format."
+        )
 
     with live_preview_slot:
         _render_live_preview_section(recipe, machine, cfg)

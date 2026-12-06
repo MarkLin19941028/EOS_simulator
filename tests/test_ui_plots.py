@@ -806,11 +806,29 @@ class TestPlotlyFigures:
         at.run()
         assert not at.exception
 
+        expander_map = {e.label: e for e in at.expander}
+        for label in (
+            "Import / Export Recipe (v2 JSON / Legacy .txt / .csv)",
+            "Tool / MachineConfig",
+            "Global Recipe Settings",
+            "Solver & Physics Settings",
+        ):
+            assert label in expander_map
+            assert expander_map[label].proto.expanded is False
+
         subheaders = [sh.value for sh in at.subheader]
-        idx_tool = subheaders.index("Tool / MachineConfig")
         idx_live = subheaders.index("Live Recipe Simulation & Moving Pattern")
         idx_proc = next(i for i, s in enumerate(subheaders) if s.startswith("Processes ("))
-        assert idx_tool < idx_live < idx_proc
+        assert idx_live < idx_proc
+
+        button_labels = [b.label for b in at.button]
+        assert "+ Add Process" not in button_labels
+        assert "- Remove Last Process" not in button_labels
+
+        download_labels = [d.label for d in at.get("download_button")]
+        assert "Download Recipe (v2 JSON)" not in download_labels
+        assert "Export Recipe (v2 JSON)" in download_labels
+        assert "Export Legacy Recipe (.txt)" in download_labels
 
         ref_btn = next(b for b in at.button if b.label == "Refresh Preview")
         assert ref_btn.key == "btn_refresh_live_preview"

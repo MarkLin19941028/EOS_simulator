@@ -21,7 +21,7 @@ calibration = [
     "optuna>=3.6",
 ]
 ui = [
-    "streamlit>=1.35",
+    "streamlit>=1.51",
     "plotly>=5.20",
     "pandas>=2.0",
 ]

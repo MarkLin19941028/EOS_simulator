@@ -343,6 +343,21 @@ def load_machine_config_json(filepath: str | Path) -> MachineConfig:
     return MachineConfig.from_dict(payload)
 
 
+def serialize_recipe_json(
+    recipe: Recipe,
+    machine_config: MachineConfig | None = None,
+    sim_config: SimConfig | None = None,
+) -> str:
+    """Serialize a v2 Recipe (plus optional MachineConfig and SimConfig) as JSON text."""
+    payload: dict[str, Any] = {
+        "schema_version": 2,
+        "recipe": recipe.to_dict(),
+        "machine_config": (machine_config or MachineConfig.eos()).to_dict(),
+        "sim_config": (sim_config or SimConfig()).to_dict(),
+    }
+    return json.dumps(payload, indent=2)
+
+
 def save_recipe_json(
     filepath: str | Path,
     recipe: Recipe,
@@ -351,13 +366,86 @@ def save_recipe_json(
 ) -> Path:
     """Serialize a v2 Recipe (plus optional MachineConfig and SimConfig) as JSON."""
     path = Path(filepath)
-    payload: dict[str, Any] = {
-        "schema_version": 2,
-        "recipe": recipe.to_dict(),
-        "machine_config": (machine_config or MachineConfig.eos()).to_dict(),
-        "sim_config": (sim_config or SimConfig()).to_dict(),
-    }
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    path.write_text(
+        serialize_recipe_json(recipe, machine_config=machine_config, sim_config=sim_config),
+        encoding="utf-8",
+    )
+    return path
+
+
+def format_legacy_recipe_text(
+    recipe: Recipe,
+    machine_config: MachineConfig | None = None,
+    sim_config: SimConfig | None = None,
+) -> str:
+    """Format a v2 Recipe, MachineConfig, and SimConfig into legacy INI-style .txt text."""
+    machine = machine_config or MachineConfig.eos()
+    cfg = sim_config or SimConfig()
+    base_fluid = recipe.processes[0].fluid if recipe.processes else FluidProperties.diw()
+
+    lines: list[str] = [
+        "[GLOBAL]",
+        f"spin_direction = {recipe.spin_dir}",
+        "water_setting_mode = Manual",
+        f"viscosity = {base_fluid.viscosity_mpa_s}",
+        f"surface_tension = {base_fluid.surface_tension_mn_m}",
+        f"evaporation_rate = {base_fluid.evaporation_rate_um_s}",
+        "",
+        "[PHYSICS_SYSTEM]",
+        f"MAX_NOZZLE_SPEED_MMS = {machine.max_nozzle_speed_mms}",
+        f"FLUID_CONDUCTIVITY = {base_fluid.conductivity_s_m}",
+        f"FLUID_RELATIVE_PERMITTIVITY = {base_fluid.relative_permittivity}",
+    ]
+
+    for legacy_key, (field_name, _) in _LEGACY_CONFIG_KEY_MAP.items():
+        val = getattr(cfg, field_name)
+        if legacy_key == "ETCHING_SATURATION_THICKNESS":
+            formatted_val: Any = float(val) / 1000.0
+        elif legacy_key == "PRE_DEFECT_COUNT":
+            formatted_val = int(round(float(val)))
+        else:
+            formatted_val = val
+        lines.append(f"{legacy_key} = {formatted_val}")
+
+    for proc_idx, proc in enumerate(recipe.processes, start=1):
+        arm_str = "None" if proc.arm_id == 0 else f"Arm {proc.arm_id}"
+        lines.extend(
+            [
+                "",
+                f"[PROCESS_{proc_idx}]",
+                f"dispense_arm = {arm_str}",
+                f"flow_rate = {proc.flow_rate_ml_min}",
+                f"total_duration = {proc.total_duration_s}",
+                f"start_from_center = {proc.start_from_center}",
+                f"spin_mode = {proc.spin_params.mode}",
+            ]
+        )
+        if proc.spin_params.mode == "Speed Ramp":
+            lines.append(f"start_rpm = {proc.spin_params.start_rpm}")
+            lines.append(f"end_rpm = {proc.spin_params.end_rpm}")
+        else:
+            lines.append(f"simple_rpm = {proc.spin_params.rpm}")
+        if proc.arm_id != 0:
+            lines.append(f"steps = {len(proc.steps)}")
+            for step_idx, step in enumerate(proc.steps, start=1):
+                lines.append(f"step_{step_idx}_pos = {step.pos}")
+                lines.append(f"step_{step_idx}_speed = {step.speed}")
+
+    return "\n".join(lines) + "\n"
+
+
+def save_legacy_recipe_txt(
+    filepath: str | Path,
+    recipe: Recipe,
+    machine_config: MachineConfig | None = None,
+    sim_config: SimConfig | None = None,
+) -> Path:
+    """Write a v2 Recipe (plus optional MachineConfig and SimConfig) as a legacy .txt file."""
+    path = Path(filepath)
+    path.write_text(
+        format_legacy_recipe_text(recipe, machine_config=machine_config, sim_config=sim_config),
+        encoding="utf-8",
+    )
     return path
 
 

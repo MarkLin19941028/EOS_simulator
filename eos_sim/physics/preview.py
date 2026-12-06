@@ -92,7 +92,7 @@ def _compute_preview_film_data(
 ) -> PreviewFilmData | None:
     """Run authoritative ContinuumFilmSolver at preview resolution and encode uint8 keyframes."""
     t_start = time.perf_counter()
-    gn = max(24, min(int(preview_grid_resolution), int(sim_config.grid_resolution)))
+    gn = max(24, min(preview_grid_resolution, sim_config.grid_resolution))
     machine_si = machine.to_si()
     cfg_si = sim_config.to_si()
     grid = build_wafer_grid(resolution=gn, wafer_radius_m=machine_si.wafer.radius_m)
@@ -118,7 +118,7 @@ def _compute_preview_film_data(
     else:
         dt_kf = max(
             1.0 / max(1.0, float(film_fps)),
-            total_dur / max(1, int(max_film_frames) - 1),
+            total_dur / max(1, max_film_frames - 1),
         )
         film_times = []
         t_cur = 0.0
@@ -197,7 +197,7 @@ def _compute_preview_film_data(
         vmax_um=round(vmax_um, 3),
         frames_b64=frames_b64,
         compute_ms=round(elapsed_ms, 1),
-        substeps=int(solver.substeps_taken),
+        substeps=solver.substeps_taken,
     )
 
 
@@ -230,7 +230,7 @@ class LivePreviewFilmManager:
     """Daemon-thread manager for multi-session cancellable background preview computation."""
 
     def __init__(self, max_cache_entries: int = 16) -> None:
-        self._max_cache = max(1, int(max_cache_entries))
+        self._max_cache = max(1, max_cache_entries)
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._cache: OrderedDict[str, PreviewFilmData] = OrderedDict()
@@ -283,7 +283,7 @@ class LivePreviewFilmManager:
                 recipe=rec_copy,
                 machine=mach_copy,
                 sim_config=cfg_copy,
-                preview_grid_resolution=int(preview_grid_resolution),
+                preview_grid_resolution=preview_grid_resolution,
             )
             self._pending_by_session.move_to_end(session_id)
             self._cond.notify()
