@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import math
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 
@@ -17,6 +18,45 @@ from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.pre import PREResult
 from eos_sim.physics.runner import SimulationResult
 from eos_sim.reporting.comparison import PORComparisonReport
+
+
+def export_preview_radial_csv(
+    filepath: str | Path,
+    *,
+    r_centers_mm: Sequence[float],
+    mean_um: Sequence[float],
+    std_um: Sequence[float],
+    counts: Sequence[int],
+    time_s: float,
+) -> Path:
+    """Write a single-timestamp 1D radial film profile snapshot from live preview to CSV."""
+    path = Path(filepath)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "time_s",
+                "radius_mm",
+                "film_thickness_mean_um",
+                "film_thickness_std_um",
+                "cell_count",
+            ]
+        )
+        t_str = f"{float(time_s):.4f}"
+        n = min(len(r_centers_mm), len(mean_um), len(std_um), len(counts))
+        for idx in range(n):
+            writer.writerow(
+                [
+                    t_str,
+                    f"{float(r_centers_mm[idx]):.4f}",
+                    f"{float(mean_um[idx]):.6g}",
+                    f"{float(std_um[idx]):.6g}",
+                    int(counts[idx]),
+                ]
+            )
+    return path
 
 
 def export_radial_profile_csv(filepath: str | Path, result: SimulationResult) -> Path:

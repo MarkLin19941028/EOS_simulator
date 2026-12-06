@@ -76,11 +76,9 @@ from eos_sim.reporting.export import (
     export_defect_map_csv,
     export_etching_radial_csv,
     export_pre_radial_csv,
-    export_radial_profile_csv,
-    export_time_series_csv,
+    export_preview_radial_csv,
     render_charging_summary_png,
     render_etching_summary_png,
-    render_film_summary_png,
     render_pre_summary_png,
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobStatus
@@ -110,13 +108,11 @@ from eos_sim.ui.plots import (
     build_diff_map_2d_figure,
     build_etching_evolution_figure,
     build_etching_heatmap_figure,
-    build_film_heatmap_figure,
     build_multi_recipe_radial_figure,
     build_pre_defect_map_figure,
     build_pre_evolution_figure,
     build_radial_profile_figure,
     build_sensitivity_bar_figure,
-    build_spin_dry_timeseries_figure,
 )
 
 _REPO_POR_PATH = Path(__file__).resolve().parents[2] / "POR.txt"
@@ -419,7 +415,7 @@ def _render_live_preview_section(
     machine: MachineConfig,
     cfg: SimConfig,
 ) -> None:
-    """Render 60 FPS HTML5 live recipe simulation & Moving Pattern preview with exports."""
+    """Render 60 FPS HTML5 live recipe simulation, Moving Pattern, and Water Film Analysis."""
     st.divider()
     st.markdown(
         """
@@ -434,17 +430,31 @@ def _render_live_preview_section(
             border-color: #4ce8ff !important;
             color: #ffffff !important;
         }
+        .st-key-btn_run_film_simulation button {
+            background-color: #1e3a5f !important;
+            border-color: #60a5fa !important;
+            color: #ffffff !important;
+        }
+        .st-key-btn_run_film_simulation button:hover {
+            background-color: #274c7d !important;
+            border-color: #93c5fd !important;
+            color: #ffffff !important;
+        }
         </style>
         """,
         unsafe_allow_html=True,
     )
-    preview_key = json.dumps(
+    base_key = json.dumps(
         {"recipe": recipe.to_dict(), "machine": machine.to_dict(), "cfg": cfg.to_dict()},
         sort_keys=True,
     )
+    fast_res = min(56, int(cfg.grid_resolution))
+    sim_res = int(cfg.grid_resolution)
+    fast_key = f"{base_key}|res={fast_res}"
+    sim_key = f"{base_key}|res={sim_res}"
 
-    h_title, h_btn, h_auto, h_status = st.columns(
-        [2.3, 0.95, 0.95, 1.8], vertical_alignment="center"
+    h_title, h_btn, h_run, h_auto, h_status = st.columns(
+        [2.0, 0.85, 0.95, 0.75, 1.45], vertical_alignment="center"
     )
     with h_title:
         st.subheader("Live Recipe Simulation & Moving Pattern")
@@ -452,55 +462,103 @@ def _render_live_preview_section(
         refresh_clicked = st.button(
             "Refresh Preview", key="btn_refresh_live_preview", type="primary"
         )
+    with h_run:
+        run_sim_clicked = st.button(
+            "Run Simulation",
+            key="btn_run_film_simulation",
+            help=f"Run high-resolution {sim_res}×{sim_res} continuum film simulation using Solver & Physics Settings.",
+        )
     with h_auto:
         auto_update = st.checkbox(
             "Auto Film",
             value=bool(st.session_state.live_preview_auto_update),
             key="chk_auto_live_film",
-            help="Automatically recompute 2D continuum liquid film in the background when parameters change.",
+            help="Automatically recompute 56×56 preview liquid film in the background when parameters change.",
         )
         st.session_state.live_preview_auto_update = bool(auto_update)
 
     mgr = get_live_preview_manager()
     session_id = str(st.session_state.live_preview_session_id)
-    if refresh_clicked:
-        mgr.submit(preview_key, recipe, machine, cfg, session_id=session_id, force=True)
-    elif auto_update and mgr.get_cached(preview_key) is None:
-        mgr.submit(preview_key, recipe, machine, cfg, session_id=session_id, force=False)
+    if run_sim_clicked:
+        mgr.submit(
+            sim_key,
+            recipe,
+            machine,
+            cfg,
+            session_id=session_id,
+            force=True,
+            preview_grid_resolution=sim_res,
+        )
+    elif refresh_clicked:
+        mgr.submit(
+            fast_key,
+            recipe,
+            machine,
+            cfg,
+            session_id=session_id,
+            force=True,
+            preview_grid_resolution=fast_res,
+        )
+    elif auto_update and mgr.get_cached(sim_key) is None and mgr.get_cached(fast_key) is None:
+        mgr.submit(
+            fast_key,
+            recipe,
+            machine,
+            cfg,
+            session_id=session_id,
+            force=False,
+            preview_grid_resolution=fast_res,
+        )
 
-    cached_film = mgr.get_cached(preview_key)
+    cached_sim = mgr.get_cached(sim_key)
+    cached_fast = mgr.get_cached(fast_key)
+    cached_film = cached_sim if cached_sim is not None else cached_fast
 
     @st.fragment(run_every="0.5s")
     def _poll_live_preview_film() -> None:
-        st_info = mgr.status(preview_key, session_id=session_id)
-        if st_info.state == PreviewJobState.RUNNING:
+        sim_st = mgr.status(sim_key, session_id=session_id)
+        fast_st = mgr.status(fast_key, session_id=session_id)
+        if sim_st.state == PreviewJobState.RUNNING:
             st.progress(
-                max(0.0, min(1.0, st_info.progress)),
-                text=f"Computing film {int(st_info.progress * 100)}%...",
+                max(0.0, min(1.0, sim_st.progress)),
+                text=f"Simulating {sim_res}×{sim_res} ({int(sim_st.progress * 100)}%)...",
             )
-        elif st_info.state == PreviewJobState.READY and st_info.data is not None:
+        elif sim_st.state == PreviewJobState.READY and sim_st.data is not None and cached_sim is None:
             st.rerun()
-        elif st_info.state == PreviewJobState.ERROR:
-            st.warning(f"Film preview error: {st_info.error}")
+        elif fast_st.state == PreviewJobState.RUNNING:
+            st.progress(
+                max(0.0, min(1.0, fast_st.progress)),
+                text=f"Preview {fast_res}×{fast_res} ({int(fast_st.progress * 100)}%)...",
+            )
+        elif fast_st.state == PreviewJobState.READY and fast_st.data is not None and cached_film is None:
+            st.rerun()
+        elif sim_st.state == PreviewJobState.ERROR:
+            st.warning(f"Simulation error: {sim_st.error}")
+        elif fast_st.state == PreviewJobState.ERROR:
+            st.warning(f"Film preview error: {fast_st.error}")
         else:
-            st.caption('Click "Refresh Preview" to compute liquid film')
+            st.caption('Click "Refresh Preview" or "Run Simulation" to compute liquid film')
 
     with h_status:
-        if cached_film is not None:
+        sim_st_now = mgr.status(sim_key, session_id=session_id)
+        fast_st_now = mgr.status(fast_key, session_id=session_id)
+        if sim_st_now.state == PreviewJobState.RUNNING:
+            _poll_live_preview_film()
+        elif cached_film is not None and fast_st_now.state != PreviewJobState.RUNNING:
+            mode_lbl = "Simulation" if cached_sim is not None else "Preview"
             st.caption(
-                f"Continuum Film ({cached_film['gn']}x{cached_film['gn']} TVD) · "
+                f"{mode_lbl} ({cached_film['gn']}×{cached_film['gn']} TVD) · "
                 f"{cached_film['compute_ms']:.0f} ms · max {cached_film['vmax_um']:.1f} µm"
             )
-        elif auto_update or refresh_clicked:
+        elif auto_update or refresh_clicked or run_sim_clicked:
             _poll_live_preview_film()
         else:
-            st_info = mgr.status(preview_key, session_id=session_id)
-            if st_info.state == PreviewJobState.RUNNING:
-                _poll_live_preview_film()
-            elif st_info.state == PreviewJobState.ERROR:
-                st.warning(f"Film preview error: {st_info.error}")
+            if sim_st_now.state == PreviewJobState.ERROR:
+                st.warning(f"Simulation error: {sim_st_now.error}")
+            elif fast_st_now.state == PreviewJobState.ERROR:
+                st.warning(f"Film preview error: {fast_st_now.error}")
             else:
-                st.caption('Click "Refresh Preview" to compute liquid film')
+                st.caption('Click "Refresh Preview" or "Run Simulation" to compute liquid film')
 
     try:
         payload = build_live_preview_payload(
@@ -537,9 +595,20 @@ def _render_live_preview_section(
         safe_name = _sanitize_filename(recipe.name)
         act_type = preview_action.get("type")
 
-        if act_type in ("generate_video", "generate_pattern_png"):
-            is_video = act_type == "generate_video"
-            if is_video:
+        if act_type in ("generate_video", "generate_pattern_png", "export_radial_csv"):
+            if act_type == "export_radial_csv":
+                if cached_film is None or not cached_film.get("radial_r_mm"):
+                    st.warning("No computed film data available to export Radial CSV.")
+                    return
+                n_film = max(1, len(cached_film.get("times", [])))
+                f_idx = max(0, min(n_film - 1, int(preview_action.get("film_frame_idx", 0))))
+                t_val = float(cached_film["times"][f_idx]) if cached_film.get("times") else 0.0
+                t_tag = f"{t_val:.2f}s".replace(".", "p")
+                default_name = f"{safe_name}_radial_t{t_tag}.csv"
+                dialog_prompt = "Save Radial Profile CSV (.csv)"
+                default_ext = ".csv"
+                mime = "text/csv"
+            elif act_type == "generate_video":
                 speed_tag = f"{speed:g}".replace(".", "p")
                 film_tag = "film" if show_film else "nofilm"
                 default_name = f"{safe_name}_live_preview_{film_tag}_{speed_tag}x.mp4"
@@ -565,7 +634,29 @@ def _render_live_preview_section(
                     if (save_status == "selected" and target_path is not None)
                     else (out_dir / default_name)
                 )
-                if is_video:
+                if act_type == "export_radial_csv":
+                    assert cached_film is not None
+                    r_mm = [float(v) for v in cached_film["radial_r_mm"]]
+                    counts = [int(v) for v in cached_film["radial_counts"]]
+                    n_bins = len(r_mm)
+                    n_film = max(1, len(cached_film.get("times", [])))
+                    f_idx = max(0, min(n_film - 1, int(preview_action.get("film_frame_idx", 0))))
+                    mean_all = np.frombuffer(
+                        base64.b64decode(cached_film["radial_mean_b64"]), dtype="<f4"
+                    ).reshape(n_film, n_bins)
+                    std_all = np.frombuffer(
+                        base64.b64decode(cached_film["radial_std_b64"]), dtype="<f4"
+                    ).reshape(n_film, n_bins)
+                    t_val = float(cached_film["times"][f_idx]) if cached_film.get("times") else 0.0
+                    export_preview_radial_csv(
+                        render_target,
+                        r_centers_mm=r_mm,
+                        mean_um=mean_all[f_idx].tolist(),
+                        std_um=std_all[f_idx].tolist(),
+                        counts=counts,
+                        time_s=t_val,
+                    )
+                elif act_type == "generate_video":
                     export_payload = payload
                     if show_film and export_payload.get("film") is None:
                         with st.spinner("Computing liquid film & rendering video (.mp4)..."):
@@ -899,9 +990,6 @@ def _render_recipe_editor_page() -> None:
             )
             st.session_state.sim_config = cfg
 
-    live_preview_slot = st.container()
-
-    st.divider()
     st.subheader(f"Processes ({len(recipe.processes)})")
     process_strip_slot = st.container()
 
@@ -982,194 +1070,8 @@ def _render_recipe_editor_page() -> None:
             "v2 JSON preserves per-process fluids and full solver config; .txt exports legacy POR.txt format."
         )
 
-    with live_preview_slot:
-        _render_live_preview_section(recipe, machine, cfg)
-
-
-def _ensure_cached_exports(result: SimulationResult, out_dir: Path) -> dict[str, Path]:
-    """Generate CSV and OO PNG artifacts once per SimulationResult rather than every slider drag."""
-    res_key = id(result)
-    if st.session_state.exported_result_key == res_key and st.session_state.exported_files:
-        return dict(st.session_state.exported_files)
-    files = {
-        "radial_csv": export_radial_profile_csv(out_dir / "radial_profile.csv", result),
-        "ts_csv": export_time_series_csv(out_dir / "time_series.csv", result),
-        "summary_png": render_film_summary_png(out_dir / "film_summary.png", result),
-    }
-    st.session_state.exported_result_key = res_key
-    st.session_state.exported_files = files
-    return files
-
-
-def _render_film_explorer_page() -> None:
-    st.header("Film & Spin-Dry Explorer")
-    mgr = get_job_manager()
-    recipe: Recipe = st.session_state.recipe
-    machine: MachineConfig = st.session_state.machine_config
-    cfg: SimConfig = st.session_state.sim_config
-
-    active_id: str | None = st.session_state.active_job_id
-    active_snap = mgr.get_status(active_id) if active_id is not None else None
-    is_running = active_snap is not None and active_snap.status in (
-        JobStatus.PENDING,
-        JobStatus.RUNNING,
-    )
-
-    c_stream, c_run, c_stat = st.columns([1.2, 1.3, 2.5])
-    with c_stream:
-        stream_mp4 = st.checkbox("Stream MP4 during run", value=True)
-    with c_run:
-        if st.button("Run Simulation (Background)", type="primary", disabled=is_running):
-            out_dir: Path = st.session_state.export_dir
-            safe_name = _sanitize_filename(recipe.name)
-            mp4_target = out_dir / f"{safe_name}_stream.mp4" if stream_mp4 else None
-            st.session_state.last_job_error = None
-            job_id = mgr.submit_simulation(
-                recipe,
-                machine,
-                cfg,
-                initial_film_thickness_um=float(st.session_state.initial_film_um),
-                output_video_path=mp4_target,
-                track_chemistry=False,
-            )
-            st.session_state.active_job_id = job_id
-            st.rerun()
-
-    @st.fragment(run_every="1s")
-    def _poll_job_status() -> None:
-        jid: str | None = st.session_state.active_job_id
-        if jid is None:
-            return
-        snap = mgr.get_status(jid)
-        if snap.status in (JobStatus.PENDING, JobStatus.RUNNING):
-            st.progress(snap.progress, text=f"Job `{jid}` ({snap.recipe_name}): {snap.status.value}")
-        elif snap.status == JobStatus.COMPLETED:
-            res = mgr.get_result(jid)
-            if res is not None and st.session_state.latest_result is not res:
-                st.session_state.latest_result = res
-                st.session_state.latest_video_path = snap.video_path
-                st.session_state.exported_result_key = None
-                st.session_state.active_job_id = None
-                _register_library_result(res)
-                st.rerun()
-        elif snap.status == JobStatus.FAILED:
-            st.session_state.last_job_error = f"Simulation job `{jid}` failed: {snap.error}"
-            st.session_state.active_job_id = None
-            st.rerun()
-
-    with c_stat:
-        _poll_job_status()
-
-    if st.session_state.last_job_error:
-        st.error(st.session_state.last_job_error)
-
-    result: SimulationResult | None = st.session_state.latest_result
-    if result is None:
-        st.info("Configure your recipe and click **Run Simulation (Background)** to explore results.")
-        return
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Final Wet Coverage", f"{result.final_wet_coverage_pct:.1f}%")
-    dry_str = (
-        f"{result.time_series.dry_out_time_s:.2f} s"
-        if result.time_series.dry_out_time_s is not None
-        else "Not Dry"
-    )
-    k2.metric("Dry-out Time", dry_str)
-    k3.metric("Mean Film Thickness", f"{result.time_series.mean_thickness_um[-1]:.2f} um")
-    k4.metric("Mass Balance Error", f"{result.mass_balance.relative_error:.2e}")
-
-    st.subheader("Interactive Time Scrubber & 2D Film Heatmap")
-    if result.keyframes:
-        max_idx = len(result.keyframes) - 1
-        if max_idx > 0:
-            kf_idx = st.slider(
-                "Time Scrubber (Keyframe Index)",
-                min_value=0,
-                max_value=max_idx,
-                value=max_idx,
-            )
-        else:
-            kf_idx = 0
-        kf = result.keyframes[kf_idx]
-        trail = [
-            k.nozzle_pos_wafer_mm
-            for k in result.keyframes[: kf_idx + 1]
-            if k.nozzle_pos_wafer_mm is not None
-        ]
-        vmax_global = max(
-            1.0, float(max(np.max(k.film_thickness_um) for k in result.keyframes))
-        )
-        st.plotly_chart(
-            build_film_heatmap_figure(kf, result.grid, vmax_um=vmax_global, nozzle_trail_wafer_mm=trail),
-            use_container_width=True,
-        )
-
-    p1, p2 = st.columns(2)
-    with p1:
-        st.plotly_chart(
-            build_radial_profile_figure(result.radial_film_thickness_um),
-            use_container_width=True,
-        )
-    with p2:
-        st.plotly_chart(
-            build_spin_dry_timeseries_figure(result.time_series),
-            use_container_width=True,
-        )
-
     st.divider()
-    st.subheader("Exports (CSV / OO PNG / Streaming MP4)")
-    out_dir = st.session_state.export_dir
-    files = _ensure_cached_exports(result, out_dir)
-    safe_res_name = _sanitize_filename(result.recipe_name)
-
-    e1, e2, e3, e4 = st.columns(4)
-    with e1:
-        st.download_button(
-            "Download Radial CSV",
-            data=files["radial_csv"].read_bytes(),
-            file_name=f"{safe_res_name}_radial.csv",
-            mime="text/csv",
-        )
-    with e2:
-        st.download_button(
-            "Download Time-Series CSV",
-            data=files["ts_csv"].read_bytes(),
-            file_name=f"{safe_res_name}_timeseries.csv",
-            mime="text/csv",
-        )
-    with e3:
-        st.download_button(
-            "Download Summary PNG",
-            data=files["summary_png"].read_bytes(),
-            file_name=f"{safe_res_name}_summary.png",
-            mime="image/png",
-        )
-    with e4:
-        vid_path: Path | None = st.session_state.latest_video_path
-        if vid_path is not None and vid_path.exists():
-            st.download_button(
-                "Download MP4 Video",
-                data=vid_path.read_bytes(),
-                file_name=vid_path.name,
-                mime="video/mp4",
-            )
-        elif st.button("Stream MP4 Now (Background)", disabled=is_running):
-            mp4_target = out_dir / f"{safe_res_name}_stream.mp4"
-            st.session_state.last_job_error = None
-            job_id = mgr.submit_simulation(
-                recipe,
-                machine,
-                cfg,
-                initial_film_thickness_um=float(st.session_state.initial_film_um),
-                output_video_path=mp4_target,
-                track_chemistry=False,
-            )
-            st.session_state.active_job_id = job_id
-            st.rerun()
-
-    if st.session_state.latest_video_path is not None and Path(st.session_state.latest_video_path).exists():
-        st.video(str(st.session_state.latest_video_path))
+    _render_live_preview_section(recipe, machine, cfg)
 
 
 def _ensure_cached_etching_exports(result: SimulationResult, out_dir: Path) -> dict[str, Path]:
@@ -2112,7 +2014,7 @@ def _render_por_comparison_page() -> None:
     if not library:
         st.info(
             "No simulated recipes in library yet. Run the active editor recipe or upload "
-            "candidate recipes above (or run one in **Film & Spin-Dry Explorer**)."
+            "candidate recipes above."
         )
         return
 
@@ -2999,7 +2901,6 @@ def main() -> None:
         "Workspace",
         options=[
             "Recipe & Machine Editor",
-            "Film & Spin-Dry Explorer",
             "Etching Amount Explorer",
             "PRE & Defect Map Explorer",
             "Charging (KPFM) Explorer",
@@ -3012,8 +2913,6 @@ def main() -> None:
 
     if page == "Recipe & Machine Editor":
         _render_recipe_editor_page()
-    elif page == "Film & Spin-Dry Explorer":
-        _render_film_explorer_page()
     elif page == "Etching Amount Explorer":
         _render_etching_explorer_page()
     elif page == "PRE & Defect Map Explorer":

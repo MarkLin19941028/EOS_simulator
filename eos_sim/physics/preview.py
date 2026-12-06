@@ -6,11 +6,13 @@ import base64
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
+import math
 import threading
 import time
 from typing import Any, Callable
 
 import numpy as np
+from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.kinematics import (
@@ -19,8 +21,9 @@ from eos_sim.core.kinematics import (
     recommended_kinematic_substeps,
 )
 from eos_sim.core.models import FluidProperties, FluidPropertiesSI, MachineConfig, Recipe
+from eos_sim.core.units import m_to_mm, mm_to_m
 from eos_sim.physics.film_solver import ContinuumFilmSolver
-from eos_sim.physics.radial import build_wafer_grid
+from eos_sim.physics.radial import WaferGrid, build_wafer_grid
 
 
 class PreviewJobState(str, Enum):
@@ -44,6 +47,15 @@ class PreviewFilmData:
     frames_b64: str
     compute_ms: float
     substeps: int
+    radial_r_mm: tuple[float, ...]
+    radial_counts: tuple[int, ...]
+    radial_mean_b64: str
+    radial_std_b64: str
+    radial_y_max_um: float
+    wet_coverage_pct: tuple[float, ...]
+    min_thickness_um: tuple[float, ...]
+    max_thickness_um: tuple[float, ...]
+    mean_thickness_um: tuple[float, ...]
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON-ready dict consumed by the HTML5 Canvas payload."""
@@ -56,6 +68,15 @@ class PreviewFilmData:
             "frames_b64": self.frames_b64,
             "compute_ms": self.compute_ms,
             "substeps": self.substeps,
+            "radial_r_mm": list(self.radial_r_mm),
+            "radial_counts": list(self.radial_counts),
+            "radial_mean_b64": self.radial_mean_b64,
+            "radial_std_b64": self.radial_std_b64,
+            "radial_y_max_um": self.radial_y_max_um,
+            "wet_coverage_pct": list(self.wet_coverage_pct),
+            "min_thickness_um": list(self.min_thickness_um),
+            "max_thickness_um": list(self.max_thickness_um),
+            "mean_thickness_um": list(self.mean_thickness_um),
         }
 
 
@@ -79,6 +100,49 @@ class _PendingPreviewJob:
     preview_grid_resolution: int
 
 
+def _compute_radial_bin_lookup(
+    grid: WaferGrid,
+    interval_mm: float,
+    edge_exclusion_mm: float,
+) -> tuple[NDArray[np.float64], NDArray[np.bool_], NDArray[np.int64], NDArray[np.int64]]:
+    """Precompute radial bin centers, valid wafer mask, bin indices, and bin cell counts."""
+    interval = max(1e-6, float(interval_mm))
+    edge_excl = max(0.0, float(edge_exclusion_mm))
+    valid_radius_m = max(0.0, grid.wafer_radius_m - mm_to_m(edge_excl))
+    valid_radius_mm = m_to_mm(valid_radius_m)
+    n_bins = max(1, int(math.ceil(valid_radius_mm / interval - 1e-9)))
+    r_centers_mm = (np.arange(n_bins, dtype=np.float64) + 0.5) * interval
+    valid_mask = grid.wafer_mask & (grid.r_m <= valid_radius_m + 1e-12)
+    r_valid_mm = grid.r_m[valid_mask] * m_to_mm(1.0)
+    bin_idx = np.clip(np.floor(r_valid_mm / interval).astype(np.int64), 0, n_bins - 1)
+    counts = np.bincount(bin_idx, minlength=n_bins).astype(np.int64)
+    return r_centers_mm, valid_mask, bin_idx, counts
+
+
+def _compute_radial_stats_fast(
+    h_um_2d: NDArray[np.float32],
+    valid_mask: NDArray[np.bool_],
+    bin_idx: NDArray[np.int64],
+    counts: NDArray[np.int64],
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """Compute exact per-bin radial mean and std in O(N^2) using np.bincount."""
+    n_bins = len(counts)
+    vals = h_um_2d[valid_mask].astype(np.float64)
+    sum_v = np.bincount(bin_idx, weights=vals, minlength=n_bins)
+    sum_sq = np.bincount(bin_idx, weights=vals * vals, minlength=n_bins)
+
+    means = np.full(n_bins, np.nan, dtype=np.float64)
+    stds = np.full(n_bins, np.nan, dtype=np.float64)
+    nz = counts > 0
+    if np.any(nz):
+        cnt_f = counts[nz].astype(np.float64)
+        m = sum_v[nz] / cnt_f
+        var = np.maximum(0.0, (sum_sq[nz] / cnt_f) - (m * m))
+        means[nz] = m
+        stds[nz] = np.sqrt(var)
+    return means.astype(np.float32), stds.astype(np.float32)
+
+
 def _compute_preview_film_data(
     recipe: Recipe,
     machine: MachineConfig,
@@ -93,6 +157,8 @@ def _compute_preview_film_data(
     """Run authoritative ContinuumFilmSolver at preview resolution and encode uint8 keyframes."""
     t_start = time.perf_counter()
     gn = max(24, min(preview_grid_resolution, sim_config.grid_resolution))
+    effective_max_frames = min(max_film_frames, 240) if gn >= 96 else max_film_frames
+    effective_fps = min(float(film_fps), 15.0) if gn >= 96 else float(film_fps)
     machine_si = machine.to_si()
     cfg_si = sim_config.to_si()
     grid = build_wafer_grid(resolution=gn, wafer_radius_m=machine_si.wafer.radius_m)
@@ -117,8 +183,8 @@ def _compute_preview_film_data(
         film_times = [0.0]
     else:
         dt_kf = max(
-            1.0 / max(1.0, float(film_fps)),
-            total_dur / max(1, max_film_frames - 1),
+            1.0 / max(1.0, effective_fps),
+            total_dur / max(1, effective_max_frames - 1),
         )
         film_times = []
         t_cur = 0.0
@@ -127,9 +193,43 @@ def _compute_preview_film_data(
             t_cur += dt_kf
         film_times.append(total_dur)
 
-    film_angles: list[float] = [float(timeline.sample(film_times[0]).wafer_angle_rad)]
-    # Flip vertically so row 0 is +Y (top) matching HTML5 Canvas ImageData coordinates.
-    raw_frames: list[np.ndarray] = [(solver.h[::-1, :] * 1.0e6).astype(np.float32)]
+    r_centers_mm, rad_valid_mask, rad_bin_idx, rad_counts = _compute_radial_bin_lookup(
+        grid,
+        sim_config.report_interval_mm,
+        sim_config.edge_exclusion_mm,
+    )
+    h_crit_um = float(sim_config.critical_dewetting_thickness_um)
+    n_wafer = max(1, grid.n_wafer_cells)
+
+    film_angles: list[float] = []
+    raw_frames: list[np.ndarray] = []
+    radial_means_list: list[np.ndarray] = []
+    radial_stds_list: list[np.ndarray] = []
+    wet_pcts: list[float] = []
+    min_ums: list[float] = []
+    max_ums: list[float] = []
+    mean_ums: list[float] = []
+
+    def _record_keyframe(t_val: float) -> None:
+        h_um = (solver.h * 1.0e6).astype(np.float32)
+        h_wafer = h_um[grid.wafer_mask]
+        wet_pct = 100.0 * float(np.count_nonzero(h_wafer >= h_crit_um)) / float(n_wafer)
+        min_um = float(np.min(h_wafer)) if h_wafer.size > 0 else 0.0
+        max_um = float(np.max(h_wafer)) if h_wafer.size > 0 else 0.0
+        mean_um = float(np.mean(h_wafer)) if h_wafer.size > 0 else 0.0
+        r_mean, r_std = _compute_radial_stats_fast(h_um, rad_valid_mask, rad_bin_idx, rad_counts)
+
+        film_angles.append(float(timeline.sample(t_val).wafer_angle_rad))
+        # Flip vertically so row 0 is +Y (top) matching HTML5 Canvas ImageData coordinates.
+        raw_frames.append(h_um[::-1, :])
+        radial_means_list.append(r_mean)
+        radial_stds_list.append(r_std)
+        wet_pcts.append(round(wet_pct, 2))
+        min_ums.append(round(min_um, 3))
+        max_ums.append(round(max_um, 3))
+        mean_ums.append(round(mean_um, 3))
+
+    _record_keyframe(film_times[0])
     total_segs = max(1, len(film_times) - 1)
     prog_stride = max(1, total_segs // 20)
     for k in range(1, len(film_times)):
@@ -161,8 +261,7 @@ def _compute_preview_film_data(
                     track_chemistry=False,
                     update_derived=False,
                 )
-        raw_frames.append((solver.h[::-1, :] * 1.0e6).astype(np.float32))
-        film_angles.append(float(timeline.sample(t_next).wafer_angle_rad))
+        _record_keyframe(t_next)
         if progress_callback is not None and (k % prog_stride == 0 or k == total_segs):
             progress_callback(float(k) / float(total_segs))
 
@@ -170,7 +269,6 @@ def _compute_preview_film_data(
         return None
 
     flipped_mask = grid.wafer_mask[::-1, :]
-    h_crit_um = float(sim_config.critical_dewetting_thickness_um)
     wet_chunks = [arr[flipped_mask & (arr >= h_crit_um)] for arr in raw_frames]
     non_empty = [chunk for chunk in wet_chunks if chunk.size > 0]
     if non_empty:
@@ -187,7 +285,17 @@ def _compute_preview_film_data(
             scaled = np.clip((arr[wet] - h_crit_um) * inv_span, 0.0, 254.0)
             q_buf[k][wet] = np.rint(1.0 + scaled).astype(np.uint8)
 
+    radial_means_arr = np.ascontiguousarray(np.stack(radial_means_list, axis=0), dtype="<f4")
+    radial_stds_arr = np.ascontiguousarray(np.stack(radial_stds_list, axis=0), dtype="<f4")
+    upper_arr = radial_means_arr + radial_stds_arr
+    if np.any(~np.isnan(upper_arr)):
+        radial_y_max_um = max(1.0, float(np.nanmax(upper_arr)))
+    else:
+        radial_y_max_um = 10.0
+
     frames_b64 = base64.b64encode(q_buf.tobytes()).decode("ascii")
+    radial_mean_b64 = base64.b64encode(radial_means_arr.tobytes()).decode("ascii")
+    radial_std_b64 = base64.b64encode(radial_stds_arr.tobytes()).decode("ascii")
     elapsed_ms = (time.perf_counter() - t_start) * 1000.0
     return PreviewFilmData(
         gn=gn,
@@ -198,6 +306,15 @@ def _compute_preview_film_data(
         frames_b64=frames_b64,
         compute_ms=round(elapsed_ms, 1),
         substeps=solver.substeps_taken,
+        radial_r_mm=tuple(round(float(r), 4) for r in r_centers_mm),
+        radial_counts=tuple(int(c) for c in rad_counts),
+        radial_mean_b64=radial_mean_b64,
+        radial_std_b64=radial_std_b64,
+        radial_y_max_um=round(radial_y_max_um, 3),
+        wet_coverage_pct=tuple(wet_pcts),
+        min_thickness_um=tuple(min_ums),
+        max_thickness_um=tuple(max_ums),
+        mean_thickness_um=tuple(mean_ums),
     )
 
 

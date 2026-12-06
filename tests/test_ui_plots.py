@@ -129,13 +129,12 @@ class TestPlotlyFigures:
         at.run()
         assert not at.exception
         assert len(at.header) >= 1 and "Recipe & Machine Editor" in at.header[0].value
+        assert "Film & Spin-Dry Explorer" not in list(at.sidebar.radio[0].options)
 
-        # Switch sidebar workspace radio to Film & Spin-Dry Explorer with a populated result
+        # Verify another explorer page still renders cleanly
         at.session_state["latest_result"] = ui_sample_result
-        at.sidebar.radio[0].set_value("Film & Spin-Dry Explorer").run()
+        at.sidebar.radio[0].set_value("POR Comparison & 2D Diff").run()
         assert not at.exception
-        assert len(at.header) >= 1 and "Film & Spin-Dry Explorer" in at.header[0].value
-        assert len(at.slider) >= 1  # Time Scrubber slider rendered
 
     def test_por_comparison_figures_and_streamlit_dashboard(
         self, ui_sample_result: SimulationResult
@@ -852,6 +851,9 @@ class TestPlotlyFigures:
         assert ref_btn.key == "btn_refresh_live_preview"
         assert ref_btn.proto.type == "primary"
 
+        run_btn = next(b for b in at.button if b.label == "Run Simulation")
+        assert run_btn.key == "btn_run_film_simulation"
+
     def test_prompt_save_file_path_dialog_outcomes(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import subprocess
         from eos_sim.ui import app as ui_app
@@ -1020,6 +1022,9 @@ function makeFakeCtx() {
     drawImage() {},
     setLineDash() {},
     fillText() {},
+    strokeRect() {},
+    rect() {},
+    measureText(txt) { return { width: String(txt || "").length * 6 }; },
     createImageData(w, h) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
     putImageData() {},
     fillStyle: "",
@@ -1028,6 +1033,7 @@ function makeFakeCtx() {
     lineJoin: "round",
     lineCap: "round",
     font: "",
+    textAlign: "left",
     imageSmoothingEnabled: true,
   };
 }
@@ -1040,6 +1046,7 @@ function makeElement(id) {
     id,
     value: "0",
     max: "0",
+    disabled: false,
     textContent: "",
     width: 500,
     height: 410,
@@ -1072,13 +1079,17 @@ function createDOM() {
     "#btnFaster": makeElement("btnFaster"),
     "#btnGenVideo": makeElement("btnGenVideo"),
     "#btnGenPatternPng": makeElement("btnGenPatternPng"),
+    "#btnExportRadialCsv": makeElement("btnExportRadialCsv"),
     "#videoMeta": makeElement("videoMeta"),
     "#patternMeta": makeElement("patternMeta"),
+    "#filmAnalysisMeta": makeElement("filmAnalysisMeta"),
     "#speedLbl": makeElement("speedLbl"),
     "#scrubber": makeElement("scrubber"),
     "#timeReadout": makeElement("timeReadout"),
     "#chamberCanvas": makeElement("chamberCanvas"),
     "#patternCanvas": makeElement("patternCanvas"),
+    "#film2dCanvas": makeElement("film2dCanvas"),
+    "#radial1dCanvas": makeElement("radial1dCanvas"),
     ".canvases": makeElement("canvases"),
   };
   const root = {
@@ -1270,4 +1281,124 @@ function stepRaf(ts) {
             check=False,
         )
         assert proc.returncode == 0, f"Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+    def test_preview_film_radial_stats_match_compute_radial_profile(self) -> None:
+        import base64
+        import numpy as np
+        from eos_sim.physics.radial import build_wafer_grid, compute_radial_profile
+        from eos_sim.physics.preview import _compute_radial_bin_lookup, _compute_radial_stats_fast
+        from eos_sim.ui.live_preview import compute_live_preview_film
+
+        recipe = Recipe(
+            name="rad_preview_check",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1500.0,
+                    total_duration_s=0.4,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=-60.0, speed=40.0), Step(pos=10.0, speed=40.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        machine = MachineConfig.eos()
+        cfg = SimConfig(report_interval_mm=2.0, edge_exclusion_mm=3.0)
+        film = compute_live_preview_film(recipe, machine, cfg, preview_grid_resolution=48)
+        assert film is not None
+        n_frames = len(film["times"])
+        n_bins = len(film["radial_r_mm"])
+        assert n_frames >= 2
+        assert n_bins > 10
+        assert len(film["wet_coverage_pct"]) == n_frames
+        assert len(film["min_thickness_um"]) == n_frames
+        assert len(film["max_thickness_um"]) == n_frames
+        assert len(film["mean_thickness_um"]) == n_frames
+
+        mean_arr = np.frombuffer(base64.b64decode(film["radial_mean_b64"]), dtype="<f4").reshape(
+            n_frames, n_bins
+        )
+        std_arr = np.frombuffer(base64.b64decode(film["radial_std_b64"]), dtype="<f4").reshape(
+            n_frames, n_bins
+        )
+        assert np.nanmax(mean_arr[-1]) > 0.0
+        assert np.all(np.nan_to_num(std_arr, nan=0.0) >= 0.0)
+
+        # Cross-check fast vectorized radial binning against authoritative compute_radial_profile
+        grid = build_wafer_grid(48, machine.wafer.radius_m)
+        synth = (10.0 + 5.0 * np.cos(grid.r_m * 20.0) + grid.x_m * 15.0).astype(np.float32)
+        ref = compute_radial_profile(
+            synth.astype(np.float64),
+            grid,
+            interval_mm=cfg.report_interval_mm,
+            edge_exclusion_mm=cfg.edge_exclusion_mm,
+        )
+        r_mm, valid_mask, bin_idx, counts = _compute_radial_bin_lookup(
+            grid, cfg.report_interval_mm, cfg.edge_exclusion_mm
+        )
+        fast_mean, fast_std = _compute_radial_stats_fast(synth, valid_mask, bin_idx, counts)
+        assert np.allclose(r_mm, ref.r_centers_mm)
+        assert np.array_equal(counts, ref.counts)
+        assert np.allclose(fast_mean, ref.mean, rtol=1e-5, atol=1e-5, equal_nan=True)
+        assert np.allclose(fast_std, ref.std, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+    def test_live_preview_html_includes_water_film_analysis_card(self) -> None:
+        recipe = Recipe(
+            name="html_card_check",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1000.0,
+                    total_duration_s=0.3,
+                    spin_params=SpinParams(mode="Simple", rpm=300.0),
+                    steps=[Step(pos=-40.0, speed=50.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        payload = build_live_preview_payload(
+            recipe, MachineConfig.eos(), SimConfig(grid_resolution=40), include_film=False
+        )
+        html = render_live_preview_html(payload)
+        assert "film-analysis-card" in html
+        assert 'id="film2dCanvas"' in html
+        assert 'id="radial1dCanvas"' in html
+        assert 'id="btnExportRadialCsv"' in html
+        assert "Wet Coverage:" in html
+        assert "Min Thickness:" in html
+        assert "Max Thickness:" in html
+        assert "Mean Thickness:" in html
+        # drawFilm2D must not draw nozzle trajectory
+        draw_film_section = html.split("function drawFilm2D", 1)[1].split("function drawRadial1D", 1)[0]
+        assert "drawTrajectory" not in draw_film_section
+
+    def test_export_preview_radial_csv(self, tmp_path: Path) -> None:
+        import csv
+        from eos_sim.reporting.export import export_preview_radial_csv
+
+        out = export_preview_radial_csv(
+            tmp_path / "preview_rad.csv",
+            r_centers_mm=[1.0, 3.0, 5.0],
+            mean_um=[12.5, 13.0, 14.25],
+            std_um=[0.2, 0.4, 0.6],
+            counts=[10, 24, 38],
+            time_s=1.25,
+        )
+        assert out.exists()
+        with out.open("r", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+        assert rows[0] == [
+            "time_s",
+            "radius_mm",
+            "film_thickness_mean_um",
+            "film_thickness_std_um",
+            "cell_count",
+        ]
+        assert len(rows) == 4
+        assert rows[1][0] == "1.2500"
+        assert rows[1][1] == "1.0000"
+        assert rows[2][4] == "24"
+
 
