@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 from bisect import bisect_right
 import math
 from pathlib import Path
@@ -12,6 +11,12 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image, ImageDraw, ImageFont
+
+from eos_sim.physics.preview import (
+    LivePreviewBundle,
+    PreviewFilmData,
+    substep_wafer_trajectory,
+)
 
 # Exact 10-stop Viridis LUT from eos_sim.ui.live_preview
 _VIRIDIS_STOPS: tuple[tuple[int, int, int], ...] = (
@@ -247,60 +252,13 @@ def _sample_payload_at_time(payload: dict[str, Any], t: float) -> dict[str, Any]
 def _substep_wafer_trajectory(payload: dict[str, Any]) -> tuple[list[float], list[float], list[int]]:
     """Build angularly sub-stepped wafer-frame trajectory matching live_preview.js."""
     frames = payload.get("frames") or {}
-    times = frames.get("t") or []
-    n = len(times)
-    f_spray = frames.get("spray") or []
-    f_proc = frames.get("proc") or []
-    f_ang = frames.get("ang") or []
-    f_cx = frames.get("cx") or []
-    f_cy = frames.get("cy") or []
-
-    pat_x: list[float] = []
-    pat_y: list[float] = []
-    pat_break: list[int] = []
-
-    for i in range(n):
-        spr = int(f_spray[i] or 0) == 1
-        cx = f_cx[i]
-        cy = f_cy[i]
-        if spr and cx is not None and cy is not None:
-            cont = (
-                i > 0
-                and int(f_spray[i - 1] or 0) == 1
-                and int(f_proc[i] or 0) == int(f_proc[i - 1] or 0)
-                and f_cx[i - 1] is not None
-                and f_cy[i - 1] is not None
-            )
-            if cont:
-                a0 = float(f_ang[i - 1] or 0.0)
-                a1 = float(f_ang[i] or 0.0)
-                cx0 = float(f_cx[i - 1])
-                cy0 = float(f_cy[i - 1])
-                cx1 = float(cx)
-                cy1 = float(cy)
-                d_ang = abs(a1 - a0)
-                sub_steps = max(1, min(256, math.ceil(d_ang / 0.08)))
-                for k in range(1, sub_steps + 1):
-                    u = k / sub_steps
-                    cxi = cx0 + (cx1 - cx0) * u
-                    cyi = cy0 + (cy1 - cy0) * u
-                    ai = a0 + (a1 - a0) * u
-                    cos_a = math.cos(ai)
-                    sin_a = math.sin(ai)
-                    pat_x.append(cxi * cos_a + cyi * sin_a)
-                    pat_y.append(-cxi * sin_a + cyi * cos_a)
-                    pat_break.append(0)
-            else:
-                a0 = float(f_ang[i] or 0.0)
-                cx0 = float(cx)
-                cy0 = float(cy)
-                cos_a = math.cos(a0)
-                sin_a = math.sin(a0)
-                pat_x.append(cx0 * cos_a + cy0 * sin_a)
-                pat_y.append(-cx0 * sin_a + cy0 * cos_a)
-                pat_break.append(1)
-
-    return pat_x, pat_y, pat_break
+    return substep_wafer_trajectory(
+        frames.get("proc") or (),
+        frames.get("spray") or (),
+        frames.get("ang") or (),
+        frames.get("cx") or (),
+        frames.get("cy") or (),
+    )
 
 
 def _draw_notch_bgr(
@@ -403,9 +361,28 @@ def _draw_dashed_circle_bgr(
         cv2.line(img_bgr, p0, p1, color_bgr, thickness=thickness, lineType=cv2.LINE_AA)
 
 
+def _unwrap_preview_payload(
+    payload: LivePreviewBundle | dict[str, Any], *, include_film: bool
+) -> tuple[dict[str, Any], PreviewFilmData | None]:
+    if isinstance(payload, LivePreviewBundle):
+        payload_dict = {
+            "recipe_name": payload.recipe_name,
+            "spin_dir": payload.spin_dir,
+            "total_duration_s": payload.total_duration_s,
+            "wafer": payload.wafer,
+            "arms": payload.arms,
+            "frames": payload.frames,
+        }
+        film_obj = payload.film if include_film else None
+        return payload_dict, film_obj
+    raw_film = payload.get("film") if include_film else None
+    film_obj = PreviewFilmData.from_dict(raw_film) if isinstance(raw_film, dict) else None
+    return payload, film_obj
+
+
 def render_live_preview_video_mp4(
     filepath: str | Path,
-    payload: dict[str, Any],
+    payload: LivePreviewBundle | dict[str, Any],
     *,
     show_film: bool = True,
     playback_speed: float = 1.0,
@@ -423,16 +400,18 @@ def render_live_preview_video_mp4(
     if w <= 0 or h <= 0:
         raise ValueError(f"frame_size dimensions must be > 0, got {frame_size}")
 
+    payload_dict, film_obj = _unwrap_preview_payload(payload, include_film=show_film)
+
     path = Path(filepath)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     scale_ui = float(h) / 410.0
     vp = _Viewport(w, h, -350.0, 350.0, -280.0, 240.0, 14.0 * scale_ui)
-    wafer = payload.get("wafer") or {}
+    wafer = payload_dict.get("wafer") or {}
     r_mm = float(wafer.get("radius_mm", 150.0))
     notch_depth = float(wafer.get("notch_depth_mm", 15.0))
     notch_half_w = float(wafer.get("notch_half_width_mm", 7.5))
-    arms = payload.get("arms") or []
+    arms = payload_dict.get("arms") or []
 
     # Pre-render static chamber grid background once
     bg_bgr = np.full((h, w, 3), _BG_BGR, dtype=np.uint8)
@@ -479,22 +458,18 @@ def render_live_preview_video_mp4(
     center_dot_r = max(2, int(round(3.2 * scale_ui)))
     arm_thick = max(2, int(round(4.6 * scale_ui)))
 
-    # Decode optional liquid film keyframes
-    film = payload.get("film") if show_film else None
+    # Decode optional liquid film keyframes via typed PreviewFilmData
     film_gn = 0
     film_times: list[float] = []
     film_angs: list[float] = []
     film_arr: NDArray[np.uint8] | None = None
-    if isinstance(film, dict) and film.get("frames_b64") and film.get("times"):
-        film_gn = max(1, int(film.get("gn", 56)))
-        film_times = [float(x) for x in film["times"]]
-        film_angs = [float(x) for x in (film.get("angs") or [])]
-        raw_bytes = base64.b64decode(str(film["frames_b64"]))
-        expected = len(film_times) * film_gn * film_gn
-        if len(raw_bytes) >= expected:
-            film_arr = np.frombuffer(raw_bytes[:expected], dtype=np.uint8).reshape(
-                (len(film_times), film_gn, film_gn)
-            )
+    if film_obj is not None:
+        decoded = film_obj.decode_film_frames()
+        if decoded is not None:
+            film_gn = film_obj.gn
+            film_times = list(film_obj.times)
+            film_angs = list(film_obj.angs)
+            film_arr = decoded
 
     # Precompute wafer disc ROI bounds and circular clip mask for film blending
     x0_roi = max(0, ox - r_px)
@@ -513,7 +488,7 @@ def render_live_preview_video_mp4(
     cached_film_bgr_full: NDArray[np.uint8] | None = None
     cached_film_wet_full: NDArray[np.bool_] | None = None
 
-    total_dur = max(0.0, float(payload.get("total_duration_s", 0.0)))
+    total_dur = max(0.0, float(payload_dict.get("total_duration_s", 0.0)))
     if total_dur <= 0.0:
         sim_times = [0.0]
     else:
@@ -531,7 +506,7 @@ def render_live_preview_video_mp4(
     try:
         for t_sim in sim_times:
             frame = static_bg_bgr.copy()
-            s = _sample_payload_at_time(payload, t_sim)
+            s = _sample_payload_at_time(payload_dict, t_sim)
             ang = float(s["ang"])
 
             # Wafer disc
@@ -649,7 +624,7 @@ def render_live_preview_video_mp4(
 
 def render_live_moving_pattern_png(
     filepath: str | Path,
-    payload: dict[str, Any],
+    payload: LivePreviewBundle | dict[str, Any],
     *,
     image_size: tuple[int, int] = (840, 624),
 ) -> Path:
@@ -658,12 +633,14 @@ def render_live_moving_pattern_png(
     if w <= 0 or h <= 0:
         raise ValueError(f"image_size dimensions must be > 0, got {image_size}")
 
+    payload_dict, _ = _unwrap_preview_payload(payload, include_film=False)
+
     path = Path(filepath)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     scale_ui = float(h) / 410.0
     vp = _Viewport(w, h, -175.0, 175.0, -175.0, 175.0, 14.0 * scale_ui)
-    wafer = payload.get("wafer") or {}
+    wafer = payload_dict.get("wafer") or {}
     r_mm = float(wafer.get("radius_mm", 150.0))
     notch_depth = float(wafer.get("notch_depth_mm", 15.0))
     notch_half_w = float(wafer.get("notch_half_width_mm", 7.5))
@@ -697,7 +674,7 @@ def render_live_moving_pattern_png(
     _draw_notch_bgr(img, vp, r_mm, notch_depth, notch_half_w, 0.0)
 
     # Complete wafer-frame trajectory
-    pat_x, pat_y, pat_break = _substep_wafer_trajectory(payload)
+    pat_x, pat_y, pat_break = _substep_wafer_trajectory(payload_dict)
     traj_thick = max(1, int(round(1.9 * scale_ui)))
     if pat_x:
         seg_pts: list[list[int]] = []
@@ -715,8 +692,8 @@ def render_live_moving_pattern_png(
             cv2.polylines(img, [arr], isClosed=False, color=_CYAN_BGR, thickness=traj_thick, lineType=cv2.LINE_AA)
 
     # Final state readout & nozzle marker
-    total_dur = max(0.0, float(payload.get("total_duration_s", 0.0)))
-    s_end = _sample_payload_at_time(payload, total_dur)
+    total_dur = max(0.0, float(payload_dict.get("total_duration_s", 0.0)))
+    s_end = _sample_payload_at_time(payload_dict, total_dur)
     r_noz_text = "N/A"
     if s_end["wx"] is not None and s_end["wy"] is not None:
         wx_e = float(s_end["wx"])

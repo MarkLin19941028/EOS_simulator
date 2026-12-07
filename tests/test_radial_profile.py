@@ -8,8 +8,10 @@ import pytest
 
 from eos_sim.core.units import m_to_mm
 from eos_sim.physics.radial import (
+    RadialBinner,
     RadialProfile,
     WaferGrid,
+    bin_radial_samples,
     build_wafer_grid,
     compute_radial_profile,
 )
@@ -63,3 +65,50 @@ class TestRadialProfile:
         assert prof_excl.r_centers_mm[-1] == pytest.approx(145.5)
         assert int(np.sum(prof_excl.counts)) < int(np.sum(prof_full.counts))
         assert np.all(prof_excl.r_centers_mm < 147.0)
+
+    def test_valid_mask_and_radial_binner_stats(self) -> None:
+        grid = build_wafer_grid(resolution=64, wafer_radius_m=0.15)
+        mask = grid.valid_mask(edge_exclusion_mm=5.0)
+        assert mask.shape == (64, 64)
+        assert mask.dtype == np.bool_
+        assert int(np.count_nonzero(mask)) < grid.n_wafer_cells
+        assert np.max(grid.r_m[mask]) <= 0.145 + 1.0e-12
+        with pytest.raises(ValueError, match="edge_exclusion_mm"):
+            grid.valid_mask(edge_exclusion_mm=-1.0)
+
+        synth = (10.0 + 5.0 * np.cos(grid.r_m * 20.0) + grid.x_m * 15.0).astype(np.float32)
+        binner = RadialBinner(grid, interval_mm=4.0, edge_exclusion_mm=5.0)
+        fast_mean, fast_std = binner.mean_and_std(synth)
+        prof = binner.profile(synth)
+        via_fn = compute_radial_profile(synth.astype(np.float64), grid, interval_mm=4.0, edge_exclusion_mm=5.0)
+
+        assert np.allclose(fast_mean, via_fn.mean, rtol=1e-12, atol=1e-12, equal_nan=True)
+        assert np.allclose(fast_std, via_fn.std, rtol=1e-12, atol=1e-12, equal_nan=True)
+        assert np.allclose(prof.min, via_fn.min, rtol=1e-12, atol=1e-12, equal_nan=True)
+        assert np.allclose(prof.max, via_fn.max, rtol=1e-12, atol=1e-12, equal_nan=True)
+        assert np.array_equal(prof.counts, via_fn.counts)
+        assert np.all(np.nan_to_num(prof.std, nan=0.0) >= 0.0)
+        assert np.all(prof.min[prof.counts > 0] <= prof.mean[prof.counts > 0] + 1e-12)
+        assert np.all(prof.max[prof.counts > 0] >= prof.mean[prof.counts > 0] - 1e-12)
+
+    def test_bin_radial_samples_1d_and_empty_bins(self) -> None:
+        r_mm = np.array([1.0, 1.5, 6.0, 148.0])
+        values = np.array([10.0, 20.0, 50.0, 99.0])
+        prof = bin_radial_samples(
+            r_mm,
+            values,
+            wafer_radius_mm=150.0,
+            interval_mm=5.0,
+            edge_exclusion_mm=5.0,
+        )
+        assert prof.counts[0] == 2
+        assert prof.mean[0] == pytest.approx(15.0)
+        assert prof.std[0] == pytest.approx(5.0)
+        assert prof.min[0] == pytest.approx(10.0)
+        assert prof.max[0] == pytest.approx(20.0)
+        assert prof.counts[1] == 1
+        assert prof.mean[1] == pytest.approx(50.0)
+        # Sample at 148 mm is excluded by 5 mm edge exclusion
+        assert int(np.sum(prof.counts)) == 3
+        assert np.isnan(prof.mean[2])
+        assert np.isnan(prof.std[2])

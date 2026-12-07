@@ -43,17 +43,18 @@ from eos_sim.core.models import (
     Step,
 )
 from eos_sim.core.recipe_io import (
-    LoadedRecipeBundle,
     format_legacy_recipe_text,
     load_legacy_recipe,
-    load_recipe_json,
-    parse_legacy_recipe_text,
+    parse_recipe_bytes,
     serialize_recipe_json,
 )
-from eos_sim.physics.charging import ChargingResult
-from eos_sim.physics.etching import EtchingResult
 from eos_sim.physics.pre import PREResult
-from eos_sim.physics.preview import LivePreviewFilmManager, PreviewJobState
+from eos_sim.physics.preview import (
+    LivePreviewFilmManager,
+    PreviewJobState,
+    build_live_preview_bundle,
+    compute_live_preview_film_data,
+)
 from eos_sim.physics.runner import SimulationResult
 from eos_sim.reporting.batch import (
     BatchExportOptions,
@@ -61,36 +62,26 @@ from eos_sim.reporting.batch import (
     BatchJobManager,
     BatchJobStatus,
     BatchRecipeInput,
+    sanitize_output_name,
 )
 from eos_sim.reporting.comparison import (
     SUPPORTED_METRICS,
     available_metrics_for_results,
     compare_simulation_results,
-    compute_uniformity_stats,
     validate_grid_alignment,
 )
 from eos_sim.reporting.export import (
-    export_charging_radial_csv,
     export_comparison_radial_csv,
     export_comparison_summary_csv,
-    export_defect_map_csv,
-    export_etching_radial_csv,
-    export_pre_radial_csv,
     export_preview_radial_csv,
-    render_charging_summary_png,
-    render_etching_summary_png,
-    render_pre_summary_png,
 )
 from eos_sim.reporting.jobs import BackgroundJobManager, JobStatus
 from eos_sim.reporting.live_export import (
     render_live_moving_pattern_png,
     render_live_preview_video_mp4,
 )
-from eos_sim.ui.live_preview import (
-    build_live_preview_payload,
-    compute_live_preview_film,
-    render_live_preview_component,
-)
+from eos_sim.ui.live_preview import render_live_preview_component
+from eos_sim.ui.physics_explorer import EXPLORER_SPECS, render_physics_explorer
 from eos_sim.ui.process_strip import (
     apply_process_strip_action,
     render_process_strip,
@@ -103,15 +94,8 @@ from eos_sim.ui.plots import (
     build_calibration_fit_figure,
     build_calibration_history_figure,
     build_calibration_residual_figure,
-    build_charging_evolution_figure,
-    build_charging_heatmap_figure,
     build_diff_map_2d_figure,
-    build_etching_evolution_figure,
-    build_etching_heatmap_figure,
     build_multi_recipe_radial_figure,
-    build_pre_defect_map_figure,
-    build_pre_evolution_figure,
-    build_radial_profile_figure,
     build_sensitivity_bar_figure,
 )
 
@@ -140,12 +124,6 @@ def get_batch_manager() -> BatchJobManager:
 def get_live_preview_manager() -> LivePreviewFilmManager:
     """Persistent daemon-thread background film preview manager."""
     return LivePreviewFilmManager()
-
-
-def _sanitize_filename(name: str) -> str:
-    from eos_sim.reporting.batch import sanitize_output_name
-
-    return sanitize_output_name(name)
 
 
 def _consume_component_nonce(session_key: str, payload: dict[str, Any]) -> bool:
@@ -307,24 +285,6 @@ def _register_library_result(res: SimulationResult) -> str:
     if st.session_state.por_recipe_name is None:
         st.session_state.por_recipe_name = unique_name
     return unique_name
-
-
-def _parse_uploaded_recipe_bytes(
-    filename: str, raw_bytes: bytes, tmp_dir: Path
-) -> LoadedRecipeBundle:
-    """Parse an uploaded v2 JSON or legacy .txt/.csv recipe into a LoadedRecipeBundle."""
-    if filename.lower().endswith(".json"):
-        tmp_json = tmp_dir / f"uploaded_{_sanitize_filename(filename)}.json"
-        tmp_json.write_bytes(raw_bytes)
-        return load_recipe_json(tmp_json)
-    raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
-    fmt_fallback: Literal["txt", "csv"] = "csv" if filename.lower().endswith(".csv") else "txt"
-    return parse_legacy_recipe_text(
-        raw_text,
-        format_hint="auto",
-        name=Path(filename).stem,
-        fallback_fmt=fmt_fallback,
-    )
 
 
 def _sync_fluid_widget_keys(idx: int, fluid: FluidProperties, rev: int) -> None:
@@ -510,8 +470,8 @@ def _render_live_preview_section(
             preview_grid_resolution=fast_res,
         )
 
-    cached_sim = mgr.get_cached(sim_key)
-    cached_fast = mgr.get_cached(fast_key)
+    cached_sim = mgr.get_cached_data(sim_key)
+    cached_fast = mgr.get_cached_data(fast_key)
     cached_film = cached_sim if cached_sim is not None else cached_fast
 
     @st.fragment(run_every="0.5s")
@@ -547,8 +507,8 @@ def _render_live_preview_section(
         elif cached_film is not None and fast_st_now.state != PreviewJobState.RUNNING:
             mode_lbl = "Simulation" if cached_sim is not None else "Preview"
             st.caption(
-                f"{mode_lbl} ({cached_film['gn']}×{cached_film['gn']} TVD) · "
-                f"{cached_film['compute_ms']:.0f} ms · max {cached_film['vmax_um']:.1f} µm"
+                f"{mode_lbl} ({cached_film.gn}×{cached_film.gn} TVD) · "
+                f"{cached_film.compute_ms:.0f} ms · max {cached_film.vmax_um:.1f} µm"
             )
         elif auto_update or refresh_clicked or run_sim_clicked:
             _poll_live_preview_film()
@@ -561,7 +521,7 @@ def _render_live_preview_section(
                 st.caption('Click "Refresh Preview" or "Run Simulation" to compute liquid film')
 
     try:
-        payload = build_live_preview_payload(
+        bundle = build_live_preview_bundle(
             recipe,
             machine,
             cfg,
@@ -577,7 +537,7 @@ def _render_live_preview_section(
         st.session_state.live_preview_pending_download = None
 
     preview_action = render_live_preview_component(
-        payload,
+        bundle,
         initial_show_film=bool(st.session_state.live_preview_show_film),
         initial_speed=float(st.session_state.live_preview_speed),
         pending_download=pending_dl,
@@ -592,17 +552,17 @@ def _render_live_preview_section(
         st.session_state.live_preview_show_film = show_film
         st.session_state.live_preview_speed = speed
         out_dir: Path = st.session_state.export_dir
-        safe_name = _sanitize_filename(recipe.name)
+        safe_name = sanitize_output_name(recipe.name)
         act_type = preview_action.get("type")
 
         if act_type in ("generate_video", "generate_pattern_png", "export_radial_csv"):
             if act_type == "export_radial_csv":
-                if cached_film is None or not cached_film.get("radial_r_mm"):
+                if cached_film is None or not cached_film.radial_r_mm:
                     st.warning("No computed film data available to export Radial CSV.")
                     return
-                n_film = max(1, len(cached_film.get("times", [])))
+                n_film = max(1, len(cached_film.times))
                 f_idx = max(0, min(n_film - 1, int(preview_action.get("film_frame_idx", 0))))
-                t_val = float(cached_film["times"][f_idx]) if cached_film.get("times") else 0.0
+                t_val = float(cached_film.times[f_idx]) if cached_film.times else 0.0
                 t_tag = f"{t_val:.2f}s".replace(".", "p")
                 default_name = f"{safe_name}_radial_t{t_tag}.csv"
                 dialog_prompt = "Save Radial Profile CSV (.csv)"
@@ -636,42 +596,32 @@ def _render_live_preview_section(
                 )
                 if act_type == "export_radial_csv":
                     assert cached_film is not None
-                    r_mm = [float(v) for v in cached_film["radial_r_mm"]]
-                    counts = [int(v) for v in cached_film["radial_counts"]]
-                    n_bins = len(r_mm)
-                    n_film = max(1, len(cached_film.get("times", [])))
-                    f_idx = max(0, min(n_film - 1, int(preview_action.get("film_frame_idx", 0))))
-                    mean_all = np.frombuffer(
-                        base64.b64decode(cached_film["radial_mean_b64"]), dtype="<f4"
-                    ).reshape(n_film, n_bins)
-                    std_all = np.frombuffer(
-                        base64.b64decode(cached_film["radial_std_b64"]), dtype="<f4"
-                    ).reshape(n_film, n_bins)
-                    t_val = float(cached_film["times"][f_idx]) if cached_film.get("times") else 0.0
+                    f_idx = int(preview_action.get("film_frame_idx", 0))
+                    rf = cached_film.radial_frame(f_idx)
                     export_preview_radial_csv(
                         render_target,
-                        r_centers_mm=r_mm,
-                        mean_um=mean_all[f_idx].tolist(),
-                        std_um=std_all[f_idx].tolist(),
-                        counts=counts,
-                        time_s=t_val,
+                        r_centers_mm=list(rf.r_centers_mm),
+                        mean_um=list(rf.mean_um),
+                        std_um=list(rf.std_um),
+                        counts=list(rf.counts),
+                        time_s=rf.time_s,
                     )
                 elif act_type == "generate_video":
-                    export_payload = payload
-                    if show_film and export_payload.get("film") is None:
+                    export_bundle = bundle
+                    if show_film and export_bundle.film is None:
                         with st.spinner("Computing liquid film & rendering video (.mp4)..."):
-                            film_dict = compute_live_preview_film(recipe, machine, cfg)
-                        export_payload = {**payload, "film": film_dict}
+                            film_data = compute_live_preview_film_data(recipe, machine, cfg)
+                        export_bundle = bundle.with_film(film_data)
                     with st.spinner("Generating live preview video (.mp4)..."):
                         render_live_preview_video_mp4(
                             render_target,
-                            export_payload,
+                            export_bundle,
                             show_film=show_film,
                             playback_speed=speed,
                         )
                 else:
                     with st.spinner("Generating moving pattern (.png)..."):
-                        render_live_moving_pattern_png(render_target, payload)
+                        render_live_moving_pattern_png(render_target, bundle)
 
                 if not (save_status == "selected" and target_path is not None):
                     st.session_state.live_preview_pending_download = {
@@ -873,9 +823,7 @@ def _render_recipe_editor_page() -> None:
             b_imp, b_por = st.columns(2)
             with b_imp:
                 if uploaded is not None and st.button("Apply Uploaded Recipe"):
-                    bundle = _parse_uploaded_recipe_bytes(
-                        uploaded.name, uploaded.getvalue(), st.session_state.export_dir
-                    )
+                    bundle = parse_recipe_bytes(uploaded.name, uploaded.getvalue())
                     _set_active_bundle(bundle.recipe, bundle.machine_config, bundle.sim_config)
                     st.success(f"Imported {uploaded.name}")
                     st.rerun()
@@ -1049,7 +997,7 @@ def _render_recipe_editor_page() -> None:
             st.rerun()
 
     with export_slot:
-        safe_recipe_name = _sanitize_filename(recipe.name)
+        safe_recipe_name = sanitize_output_name(recipe.name)
         st.download_button(
             "Export Recipe (v2 JSON)",
             data=serialize_recipe_json(recipe, machine_config=machine, sim_config=cfg).encode("utf-8"),
@@ -1074,827 +1022,28 @@ def _render_recipe_editor_page() -> None:
     _render_live_preview_section(recipe, machine, cfg)
 
 
-def _ensure_cached_etching_exports(result: SimulationResult, out_dir: Path) -> dict[str, Path]:
-    """Generate Etching CSV and OO PNG artifacts once per SimulationResult."""
-    res_key = id(result)
-    if st.session_state.etching_exported_key == res_key and st.session_state.etching_exported_files:
-        return dict(st.session_state.etching_exported_files)
-    files = {
-        "etch_csv": export_etching_radial_csv(out_dir / "etching_radial.csv", result),
-        "etch_png": render_etching_summary_png(out_dir / "etching_summary.png", result),
-    }
-    st.session_state.etching_exported_key = res_key
-    st.session_state.etching_exported_files = files
-    return files
-
-
-def _submit_etching_job(
-    mgr: BackgroundJobManager,
-    recipe: Recipe,
-    machine: MachineConfig,
-    cfg: SimConfig,
-    mp4_target: Path | None,
-) -> None:
-    """Submit a background Etching simulation job and trigger rerun."""
-    st.session_state.etching_job_error = None
-    job_id = mgr.submit_simulation(
-        recipe,
-        machine,
-        cfg,
-        initial_film_thickness_um=float(st.session_state.initial_film_um),
-        enable_etching=True,
-        output_etching_video_path=mp4_target,
-    )
-    st.session_state.etching_job_id = job_id
-    st.rerun()
-
-
 def _render_etching_explorer_page() -> None:
-    st.header("Etching Amount Explorer")
-    mgr = get_job_manager()
-    recipe: Recipe = st.session_state.recipe
-    machine: MachineConfig = st.session_state.machine_config
-    cfg: SimConfig = st.session_state.sim_config
-
-    with st.expander("Etching Core Physical Parameters (5 Master Controls)", expanded=True):
-        ec1, ec2, ec3, ec4, ec5 = st.columns(5)
-        with ec1:
-            cfg.etching_global_scale = float(
-                st.number_input(
-                    "Global Scale",
-                    min_value=1.0e-4,
-                    max_value=100.0,
-                    value=float(cfg.etching_global_scale),
-                    format="%.4g",
-                    key="etch_global_scale",
-                )
-            )
-        with ec2:
-            cfg.etching_tau_s = float(
-                st.number_input(
-                    "Chem Aging Tau (s)",
-                    min_value=1.0e-3,
-                    max_value=50.0,
-                    value=float(cfg.etching_tau_s),
-                    format="%.4g",
-                    key="etch_tau_s",
-                )
-            )
-        with ec3:
-            cfg.etching_saturation_thickness_um = float(
-                st.number_input(
-                    "Saturation h (um)",
-                    min_value=0.1,
-                    max_value=1000.0,
-                    value=float(cfg.etching_saturation_thickness_um),
-                    format="%.4g",
-                    key="etch_sat_h",
-                )
-            )
-        with ec4:
-            cfg.etching_shear_coeff = float(
-                st.number_input(
-                    "Shear Coeff (1/Pa)",
-                    min_value=0.0,
-                    max_value=1.0,
-                    value=float(cfg.etching_shear_coeff),
-                    format="%.4g",
-                    key="etch_shear_coeff",
-                )
-            )
-        with ec5:
-            cfg.etching_impingement_bonus = float(
-                st.number_input(
-                    "Impingement Bonus",
-                    min_value=1.0,
-                    max_value=50.0,
-                    value=float(cfg.etching_impingement_bonus),
-                    format="%.4g",
-                    key="etch_imp_bonus",
-                )
-            )
-        st.session_state.sim_config = cfg
-
-    active_id: str | None = st.session_state.etching_job_id
-    active_snap = mgr.get_status(active_id) if active_id is not None else None
-    is_running = active_snap is not None and active_snap.status in (
-        JobStatus.PENDING,
-        JobStatus.RUNNING,
+    render_physics_explorer(
+        EXPLORER_SPECS["etching"],
+        mgr=get_job_manager(),
+        register_library_result=_register_library_result,
     )
-
-    c_stream, c_run, c_stat = st.columns([1.2, 1.4, 2.4])
-    with c_stream:
-        stream_mp4 = st.checkbox("Stream Etching MP4", value=True, key="etch_stream_mp4")
-    with c_run:
-        if st.button("Run Etching Simulation", type="primary", disabled=is_running):
-            out_dir: Path = st.session_state.export_dir
-            safe_name = _sanitize_filename(recipe.name)
-            mp4_target = out_dir / f"{safe_name}_etching.mp4" if stream_mp4 else None
-            _submit_etching_job(mgr, recipe, machine, cfg, mp4_target)
-
-    @st.fragment(run_every="1s")
-    def _poll_etching_job() -> None:
-        jid: str | None = st.session_state.etching_job_id
-        if jid is None:
-            return
-        snap = mgr.get_status(jid)
-        if snap.status in (JobStatus.PENDING, JobStatus.RUNNING):
-            st.progress(snap.progress, text=f"Etching Job `{jid}` ({snap.recipe_name}): {snap.status.value}")
-        elif snap.status == JobStatus.COMPLETED:
-            res = mgr.get_result(jid)
-            if res is not None and st.session_state.latest_etching_result is not res:
-                st.session_state.latest_etching_result = res
-                st.session_state.latest_etching_video_path = snap.etching_video_path
-                st.session_state.etching_exported_key = None
-                st.session_state.etching_job_id = None
-                _register_library_result(res)
-                st.rerun()
-        elif snap.status in (JobStatus.FAILED, JobStatus.CANCELLED):
-            st.session_state.etching_job_error = f"Etching job `{jid}` failed: {snap.error}"
-            st.session_state.etching_job_id = None
-            st.rerun()
-
-    with c_stat:
-        _poll_etching_job()
-
-    if st.session_state.etching_job_error:
-        st.error(st.session_state.etching_job_error)
-
-    result: SimulationResult | None = st.session_state.latest_etching_result
-    etch_res = result.module_outputs.get("etching") if result is not None else None
-    if result is None or not isinstance(etch_res, EtchingResult):
-        st.info("Configure your recipe & Etching parameters and click **Run Etching Simulation**.")
-        return
-
-    stats = compute_uniformity_stats(
-        etch_res.final_etch_amount,
-        result.grid,
-        edge_exclusion_mm=cfg.edge_exclusion_mm,
-    )
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Mean Etching (Valid)", f"{stats.mean:.4g} a.u.")
-    k2.metric("Max Etching (Valid)", f"{stats.max_val:.4g} a.u.")
-    k3.metric("Non-Uniformity (NU%)", "N/A" if np.isnan(stats.nu_pct) else f"{stats.nu_pct:.2f}%")
-    k4.metric(
-        "3-Sigma (%)",
-        "N/A" if np.isnan(stats.three_sigma_pct) else f"{stats.three_sigma_pct:.2f}%",
-    )
-
-    st.subheader("Interactive Time Scrubber & 2D Etching Amount")
-    if etch_res.keyframes:
-        max_idx = len(etch_res.keyframes) - 1
-        kf_idx = (
-            st.slider(
-                "Etching Time Scrubber (Keyframe Index)",
-                min_value=0,
-                max_value=max_idx,
-                value=max_idx,
-                key="etch_kf_slider",
-            )
-            if max_idx > 0
-            else 0
-        )
-        kf = etch_res.keyframes[kf_idx]
-        vmax_global = max(
-            1.0e-6, float(max(np.max(k.etch_amount) for k in etch_res.keyframes))
-        )
-        fig_2d = build_etching_heatmap_figure(
-            kf.etch_amount,
-            result.grid,
-            title=(
-                f"2D Etching Amount — t = {kf.time_s:.2f} s | "
-                f"{kf.rpm:.0f} RPM | Mean {kf.mean_etch_amount:.4g}"
-            ),
-            vmax=vmax_global,
-            nozzle_pos_wafer_mm=kf.nozzle_pos_wafer_mm,
-            edge_exclusion_mm=cfg.edge_exclusion_mm,
-        )
-    else:
-        fig_2d = build_etching_heatmap_figure(
-            etch_res.final_etch_amount,
-            result.grid,
-            title=f"2D Etching Amount — {result.recipe_name}",
-            edge_exclusion_mm=cfg.edge_exclusion_mm,
-        )
-    st.plotly_chart(fig_2d, use_container_width=True)
-
-    p1, p2 = st.columns(2)
-    with p1:
-        st.plotly_chart(
-            build_radial_profile_figure(
-                etch_res.radial_etch_amount,
-                title="1D Radial Etching Amount Profile",
-                y_label="Etching Amount (a.u.)",
-            ),
-            use_container_width=True,
-        )
-    with p2:
-        st.plotly_chart(
-            build_etching_evolution_figure(etch_res),
-            use_container_width=True,
-        )
-
-    st.divider()
-    st.subheader("Etching Exports (CSV / OO PNG / Streaming MP4)")
-    out_dir = st.session_state.export_dir
-    files = _ensure_cached_etching_exports(result, out_dir)
-    safe_res_name = _sanitize_filename(result.recipe_name)
-
-    e1, e2, e3 = st.columns(3)
-    with e1:
-        st.download_button(
-            "Download Etching Radial CSV",
-            data=files["etch_csv"].read_bytes(),
-            file_name=f"{safe_res_name}_etching_radial.csv",
-            mime="text/csv",
-        )
-    with e2:
-        st.download_button(
-            "Download Etching Summary PNG",
-            data=files["etch_png"].read_bytes(),
-            file_name=f"{safe_res_name}_etching_summary.png",
-            mime="image/png",
-        )
-    with e3:
-        vid_path: Path | None = st.session_state.latest_etching_video_path
-        if vid_path is not None and vid_path.exists():
-            st.download_button(
-                "Download Etching MP4",
-                data=vid_path.read_bytes(),
-                file_name=vid_path.name,
-                mime="video/mp4",
-            )
-        elif st.button("Stream Etching MP4 Now", disabled=is_running):
-            mp4_target = out_dir / f"{safe_res_name}_etching.mp4"
-            _submit_etching_job(mgr, recipe, machine, cfg, mp4_target)
-
-    if (
-        st.session_state.latest_etching_video_path is not None
-        and Path(st.session_state.latest_etching_video_path).exists()
-    ):
-        st.video(str(st.session_state.latest_etching_video_path))
-
-
-def _ensure_cached_pre_exports(result: SimulationResult, out_dir: Path) -> dict[str, Path]:
-    """Generate PRE CSV, Defect Map CSV, and OO PNG artifacts once per result."""
-    res_key = id(result)
-    if st.session_state.pre_exported_key == res_key and st.session_state.pre_exported_files:
-        return dict(st.session_state.pre_exported_files)
-    files = {
-        "pre_radial_csv": export_pre_radial_csv(out_dir / "pre_radial.csv", result),
-        "defect_csv": export_defect_map_csv(out_dir / "defect_map.csv", result),
-        "pre_png": render_pre_summary_png(out_dir / "pre_summary.png", result),
-    }
-    st.session_state.pre_exported_key = res_key
-    st.session_state.pre_exported_files = files
-    return files
-
-
-def _submit_pre_job(
-    mgr: BackgroundJobManager,
-    recipe: Recipe,
-    machine: MachineConfig,
-    cfg: SimConfig,
-    mp4_target: Path | None,
-) -> None:
-    """Submit a background PRE simulation job and trigger rerun."""
-    st.session_state.pre_job_error = None
-    job_id = mgr.submit_simulation(
-        recipe,
-        machine,
-        cfg,
-        initial_film_thickness_um=float(st.session_state.initial_film_um),
-        enable_pre=True,
-        output_pre_video_path=mp4_target,
-    )
-    st.session_state.pre_job_id = job_id
-    st.rerun()
 
 
 def _render_pre_explorer_page() -> None:
-    st.header("PRE & Reproducible Defect Map Explorer")
-    mgr = get_job_manager()
-    recipe: Recipe = st.session_state.recipe
-    machine: MachineConfig = st.session_state.machine_config
-    cfg: SimConfig = st.session_state.sim_config
-
-    with st.expander("PRE & Defect Map Parameters", expanded=True):
-        pc1, pc2, pc3, pc4 = st.columns(4)
-        with pc1:
-            cfg.pre_alpha = float(
-                st.number_input(
-                    "Alpha (Shear)",
-                    min_value=0.0,
-                    max_value=1.0,
-                    value=float(cfg.pre_alpha),
-                    format="%.4g",
-                    key="pre_ui_alpha",
-                )
-            )
-            cfg.pre_beta = float(
-                st.number_input(
-                    "Beta (Impact)",
-                    min_value=0.0,
-                    max_value=10.0,
-                    value=float(cfg.pre_beta),
-                    format="%.4g",
-                    key="pre_ui_beta",
-                )
-            )
-        with pc2:
-            cfg.pre_defect_cali = float(
-                st.number_input(
-                    "Defect Map Cali",
-                    min_value=0.01,
-                    max_value=10000.0,
-                    value=float(cfg.pre_defect_cali),
-                    format="%.4g",
-                    key="pre_ui_cali",
-                )
-            )
-            cfg.pre_trans_sensitivity = float(
-                st.number_input(
-                    "Transport Sensitivity",
-                    min_value=0.0,
-                    max_value=1000.0,
-                    value=float(cfg.pre_trans_sensitivity),
-                    format="%.4g",
-                    key="pre_ui_trans",
-                )
-            )
-        with pc3:
-            cfg.pre_redep_coeff = float(
-                st.number_input(
-                    "Re-deposition Coeff (1/s)",
-                    min_value=0.0,
-                    max_value=1.0,
-                    value=float(cfg.pre_redep_coeff),
-                    format="%.4g",
-                    key="pre_ui_redep",
-                )
-            )
-        with pc4:
-            cfg.pre_defect_count = st.number_input(
-                "Initial Defect Count",
-                min_value=10,
-                max_value=100000,
-                value=cfg.pre_defect_count,
-                step=500,
-                key="pre_ui_count",
-            )
-            cfg.pre_seed = st.number_input(
-                "Fixed Random Seed",
-                min_value=0,
-                max_value=2_000_000_000,
-                value=cfg.pre_seed,
-                step=1,
-                key="pre_ui_seed",
-            )
-        st.session_state.sim_config = cfg
-
-    active_id: str | None = st.session_state.pre_job_id
-    active_snap = mgr.get_status(active_id) if active_id is not None else None
-    is_running = active_snap is not None and active_snap.status in (
-        JobStatus.PENDING,
-        JobStatus.RUNNING,
+    render_physics_explorer(
+        EXPLORER_SPECS["pre"],
+        mgr=get_job_manager(),
+        register_library_result=_register_library_result,
     )
-
-    c_stream, c_run, c_stat = st.columns([1.2, 1.4, 2.4])
-    with c_stream:
-        stream_mp4 = st.checkbox("Stream PRE MP4", value=True, key="pre_stream_mp4")
-    with c_run:
-        if st.button("Run PRE Simulation", type="primary", disabled=is_running):
-            out_dir: Path = st.session_state.export_dir
-            safe_name = _sanitize_filename(recipe.name)
-            mp4_target = out_dir / f"{safe_name}_pre.mp4" if stream_mp4 else None
-            _submit_pre_job(mgr, recipe, machine, cfg, mp4_target)
-
-    @st.fragment(run_every="1s")
-    def _poll_pre_job() -> None:
-        jid: str | None = st.session_state.pre_job_id
-        if jid is None:
-            return
-        snap = mgr.get_status(jid)
-        if snap.status in (JobStatus.PENDING, JobStatus.RUNNING):
-            st.progress(snap.progress, text=f"PRE Job `{jid}` ({snap.recipe_name}): {snap.status.value}")
-        elif snap.status == JobStatus.COMPLETED:
-            res = mgr.get_result(jid)
-            if res is not None and st.session_state.latest_pre_result is not res:
-                st.session_state.latest_pre_result = res
-                st.session_state.latest_pre_video_path = snap.pre_video_path
-                st.session_state.pre_exported_key = None
-                st.session_state.pre_job_id = None
-                _register_library_result(res)
-                st.rerun()
-        elif snap.status in (JobStatus.FAILED, JobStatus.CANCELLED):
-            st.session_state.pre_job_error = f"PRE job `{jid}` failed: {snap.error}"
-            st.session_state.pre_job_id = None
-            st.rerun()
-
-    with c_stat:
-        _poll_pre_job()
-
-    if st.session_state.pre_job_error:
-        st.error(st.session_state.pre_job_error)
-
-    result: SimulationResult | None = st.session_state.latest_pre_result
-    pre_res = result.module_outputs.get("pre") if result is not None else None
-    if result is None or not isinstance(pre_res, PREResult):
-        st.info("Configure your recipe & PRE parameters and click **Run PRE Simulation**.")
-        return
-
-    dose_stats = compute_uniformity_stats(
-        pre_res.final_cleaning_dose,
-        result.grid,
-        edge_exclusion_mm=cfg.edge_exclusion_mm,
-    )
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Overall PRE (%)", f"{pre_res.overall_pre_pct:.2f}%")
-    k2.metric(
-        "Remaining Defects",
-        f"{pre_res.remaining_defect_count} / {pre_res.initial_defect_count}",
-    )
-    k3.metric("Seed", f"{pre_res.seed}")
-    k4.metric(
-        "Cleaning Dose NU%",
-        "N/A" if np.isnan(dose_stats.nu_pct) else f"{dose_stats.nu_pct:.2f}%",
-    )
-
-    st.subheader("Interactive Time Scrubber & 2D Cleaning Dose / Defect Map")
-    if pre_res.keyframes:
-        max_idx = len(pre_res.keyframes) - 1
-        kf_idx = (
-            st.slider(
-                "PRE Time Scrubber (Keyframe Index)",
-                min_value=0,
-                max_value=max_idx,
-                value=max_idx,
-                key="pre_kf_slider",
-            )
-            if max_idx > 0
-            else 0
-        )
-        kf = pre_res.keyframes[kf_idx]
-        vmax_dose = max(
-            1.0e-6, float(max(np.max(k.cleaning_dose) for k in pre_res.keyframes))
-        )
-        fig_2d = build_pre_defect_map_figure(
-            kf.cleaning_dose,
-            kf.defect_x_mm,
-            kf.defect_y_mm,
-            kf.defect_state,
-            result.grid,
-            title=(
-                f"2D Cleaning Dose & Defect Map — t = {kf.time_s:.2f} s | "
-                f"{kf.rpm:.0f} RPM | PRE {kf.pre_pct:.1f}%"
-            ),
-            vmax_dose=vmax_dose,
-            nozzle_pos_wafer_mm=kf.nozzle_pos_wafer_mm,
-            edge_exclusion_mm=cfg.edge_exclusion_mm,
-        )
-    else:
-        fig_2d = build_pre_defect_map_figure(
-            pre_res.final_cleaning_dose,
-            pre_res.final_defect_x_mm,
-            pre_res.final_defect_y_mm,
-            pre_res.final_defect_state,
-            result.grid,
-            title=f"2D Cleaning Dose & Defect Map — {result.recipe_name}",
-            edge_exclusion_mm=cfg.edge_exclusion_mm,
-        )
-    st.plotly_chart(fig_2d, use_container_width=True)
-
-    p1, p2 = st.columns(2)
-    with p1:
-        st.plotly_chart(
-            build_radial_profile_figure(
-                pre_res.radial_cleaning_dose,
-                title="1D Radial Cleaning Dose Profile",
-                y_label="Cleaning Dose (a.u.)",
-            ),
-            use_container_width=True,
-        )
-    with p2:
-        st.plotly_chart(
-            build_pre_evolution_figure(pre_res),
-            use_container_width=True,
-        )
-
-    st.divider()
-    st.subheader("PRE Exports (CSV / OO PNG / Streaming MP4)")
-    out_dir = st.session_state.export_dir
-    files = _ensure_cached_pre_exports(result, out_dir)
-    safe_res_name = _sanitize_filename(result.recipe_name)
-
-    e1, e2, e3, e4 = st.columns(4)
-    with e1:
-        st.download_button(
-            "Download Dose Radial CSV",
-            data=files["pre_radial_csv"].read_bytes(),
-            file_name=f"{safe_res_name}_pre_radial.csv",
-            mime="text/csv",
-        )
-    with e2:
-        st.download_button(
-            "Download Defect Map CSV",
-            data=files["defect_csv"].read_bytes(),
-            file_name=f"{safe_res_name}_defect_map.csv",
-            mime="text/csv",
-        )
-    with e3:
-        st.download_button(
-            "Download PRE Summary PNG",
-            data=files["pre_png"].read_bytes(),
-            file_name=f"{safe_res_name}_pre_summary.png",
-            mime="image/png",
-        )
-    with e4:
-        vid_path: Path | None = st.session_state.latest_pre_video_path
-        if vid_path is not None and vid_path.exists():
-            st.download_button(
-                "Download PRE MP4",
-                data=vid_path.read_bytes(),
-                file_name=vid_path.name,
-                mime="video/mp4",
-            )
-        elif st.button("Stream PRE MP4 Now", disabled=is_running):
-            mp4_target = out_dir / f"{safe_res_name}_pre.mp4"
-            _submit_pre_job(mgr, recipe, machine, cfg, mp4_target)
-
-    if (
-        st.session_state.latest_pre_video_path is not None
-        and Path(st.session_state.latest_pre_video_path).exists()
-    ):
-        st.video(str(st.session_state.latest_pre_video_path))
-
-
-def _ensure_cached_charging_exports(result: SimulationResult, out_dir: Path) -> dict[str, Path]:
-    """Generate Charging CSV and OO PNG artifacts once per SimulationResult."""
-    res_key = id(result)
-    if st.session_state.charging_exported_key == res_key and st.session_state.charging_exported_files:
-        return dict(st.session_state.charging_exported_files)
-    files = {
-        "chg_csv": export_charging_radial_csv(out_dir / "charging_radial.csv", result),
-        "chg_png": render_charging_summary_png(out_dir / "charging_summary.png", result),
-    }
-    st.session_state.charging_exported_key = res_key
-    st.session_state.charging_exported_files = files
-    return files
-
-
-def _submit_charging_job(
-    mgr: BackgroundJobManager,
-    recipe: Recipe,
-    machine: MachineConfig,
-    cfg: SimConfig,
-    mp4_target: Path | None,
-) -> None:
-    """Submit a background Charging (KPFM) simulation job and trigger rerun."""
-    st.session_state.charging_job_error = None
-    job_id = mgr.submit_simulation(
-        recipe,
-        machine,
-        cfg,
-        initial_film_thickness_um=float(st.session_state.initial_film_um),
-        enable_charging=True,
-        output_charging_video_path=mp4_target,
-    )
-    st.session_state.charging_job_id = job_id
-    st.rerun()
 
 
 def _render_charging_explorer_page() -> None:
-    st.header("Charging (KPFM Surface Potential) Explorer")
-    mgr = get_job_manager()
-    recipe: Recipe = st.session_state.recipe
-    machine: MachineConfig = st.session_state.machine_config
-    cfg: SimConfig = st.session_state.sim_config
-
-    with st.expander("Charging (KPFM) SI Parameters", expanded=True):
-        cc1, cc2, cc3 = st.columns(3)
-        with cc1:
-            cfg.charging_efficiency = float(
-                st.number_input(
-                    "Charging Efficiency (C/(m^3*Pa))",
-                    min_value=-1.0,
-                    max_value=1.0,
-                    value=float(cfg.charging_efficiency),
-                    format="%.3e",
-                    key="chg_ui_eff",
-                )
-            )
-            cfg.charging_rpm_factor = float(
-                st.number_input(
-                    "RPM Scaling Factor",
-                    min_value=0.0,
-                    max_value=50.0,
-                    value=float(cfg.charging_rpm_factor),
-                    format="%.4g",
-                    key="chg_ui_rpm_fac",
-                )
-            )
-        with cc2:
-            cfg.surface_diffusion_coeff = float(
-                st.number_input(
-                    "Surface Diffusion Coeff",
-                    min_value=0.0,
-                    max_value=1.0,
-                    value=float(cfg.surface_diffusion_coeff),
-                    format="%.4g",
-                    key="chg_ui_diff",
-                )
-            )
-            cfg.charging_base_spin_decay_per_s = float(
-                st.number_input(
-                    "Liquid Spin Decay (1/s)",
-                    min_value=1.0e-3,
-                    max_value=10.0,
-                    value=float(cfg.charging_base_spin_decay_per_s),
-                    format="%.4g",
-                    key="chg_ui_spin_dec",
-                )
-            )
-        with cc3:
-            cfg.kpfm_capacitance = float(
-                st.number_input(
-                    "KPFM Equiv. Capacitance (F/m^2)",
-                    min_value=1.0e-12,
-                    max_value=1.0e-8,
-                    value=float(cfg.kpfm_capacitance),
-                    format="%.3e",
-                    key="chg_ui_cap",
-                )
-            )
-            cfg.charging_spray_radius_mm = float(
-                st.number_input(
-                    "Spray Impact Radius (mm)",
-                    min_value=0.5,
-                    max_value=10.0,
-                    value=float(cfg.charging_spray_radius_mm),
-                    format="%.3g",
-                    key="chg_ui_spray_r",
-                )
-            )
-        st.session_state.sim_config = cfg
-
-    active_id: str | None = st.session_state.charging_job_id
-    active_snap = mgr.get_status(active_id) if active_id is not None else None
-    is_running = active_snap is not None and active_snap.status in (
-        JobStatus.PENDING,
-        JobStatus.RUNNING,
+    render_physics_explorer(
+        EXPLORER_SPECS["charging"],
+        mgr=get_job_manager(),
+        register_library_result=_register_library_result,
     )
-
-    c_stream, c_run, c_stat = st.columns([1.2, 1.4, 2.4])
-    with c_stream:
-        stream_mp4 = st.checkbox("Stream Charging MP4", value=True, key="chg_stream_mp4")
-    with c_run:
-        if st.button("Run Charging Simulation", type="primary", disabled=is_running):
-            out_dir: Path = st.session_state.export_dir
-            safe_name = _sanitize_filename(recipe.name)
-            mp4_target = out_dir / f"{safe_name}_charging.mp4" if stream_mp4 else None
-            _submit_charging_job(mgr, recipe, machine, cfg, mp4_target)
-
-    @st.fragment(run_every="1s")
-    def _poll_charging_job() -> None:
-        jid: str | None = st.session_state.charging_job_id
-        if jid is None:
-            return
-        snap = mgr.get_status(jid)
-        if snap.status in (JobStatus.PENDING, JobStatus.RUNNING):
-            st.progress(
-                snap.progress, text=f"Charging Job `{jid}` ({snap.recipe_name}): {snap.status.value}"
-            )
-        elif snap.status == JobStatus.COMPLETED:
-            res = mgr.get_result(jid)
-            if res is not None and st.session_state.latest_charging_result is not res:
-                st.session_state.latest_charging_result = res
-                st.session_state.latest_charging_video_path = snap.charging_video_path
-                st.session_state.charging_exported_key = None
-                st.session_state.charging_job_id = None
-                _register_library_result(res)
-                st.rerun()
-        elif snap.status in (JobStatus.FAILED, JobStatus.CANCELLED):
-            st.session_state.charging_job_error = f"Charging job `{jid}` failed: {snap.error}"
-            st.session_state.charging_job_id = None
-            st.rerun()
-
-    with c_stat:
-        _poll_charging_job()
-
-    if st.session_state.charging_job_error:
-        st.error(st.session_state.charging_job_error)
-
-    result: SimulationResult | None = st.session_state.latest_charging_result
-    chg_res = result.module_outputs.get("charging") if result is not None else None
-    if result is None or not isinstance(chg_res, ChargingResult):
-        st.info("Configure your recipe & Charging parameters and click **Run Charging Simulation**.")
-        return
-
-    stats = compute_uniformity_stats(
-        chg_res.final_surface_potential_v,
-        result.grid,
-        edge_exclusion_mm=cfg.edge_exclusion_mm,
-    )
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Mean Potential (Valid)", f"{stats.mean:+.3g} V")
-    k2.metric("Min Potential (Valid)", f"{stats.min_val:+.3g} V")
-    k3.metric("Max Potential (Valid)", f"{stats.max_val:+.3g} V")
-    k4.metric("Max |Potential|", f"{chg_res.max_abs_potential_v:.3g} V")
-
-    st.subheader("Interactive Time Scrubber & 2D Surface Potential (KPFM)")
-    if chg_res.keyframes:
-        max_idx = len(chg_res.keyframes) - 1
-        kf_idx = (
-            st.slider(
-                "Charging Time Scrubber (Keyframe Index)",
-                min_value=0,
-                max_value=max_idx,
-                value=max_idx,
-                key="chg_kf_slider",
-            )
-            if max_idx > 0
-            else 0
-        )
-        kf = chg_res.keyframes[kf_idx]
-        vmax_global = max(
-            1.0e-3, float(max(k.max_abs_potential_v for k in chg_res.keyframes))
-        )
-        fig_2d = build_charging_heatmap_figure(
-            kf.surface_potential_v,
-            result.grid,
-            title=(
-                f"2D Surface Potential (KPFM) — t = {kf.time_s:.2f} s | "
-                f"{kf.rpm:.0f} RPM | Mean {kf.mean_potential_v:+.3g} V"
-            ),
-            vmax_abs_v=vmax_global,
-            nozzle_pos_wafer_mm=kf.nozzle_pos_wafer_mm,
-            edge_exclusion_mm=cfg.edge_exclusion_mm,
-        )
-    else:
-        fig_2d = build_charging_heatmap_figure(
-            chg_res.final_surface_potential_v,
-            result.grid,
-            title=f"2D Surface Potential (KPFM) — {result.recipe_name}",
-            edge_exclusion_mm=cfg.edge_exclusion_mm,
-        )
-    st.plotly_chart(fig_2d, use_container_width=True)
-
-    p1, p2 = st.columns(2)
-    with p1:
-        st.plotly_chart(
-            build_radial_profile_figure(
-                chg_res.radial_surface_potential_v,
-                title="1D Radial Surface Potential Profile",
-                y_label="Surface Potential (V)",
-                clamp_lower_zero=False,
-            ),
-            use_container_width=True,
-        )
-    with p2:
-        st.plotly_chart(
-            build_charging_evolution_figure(chg_res),
-            use_container_width=True,
-        )
-
-    st.divider()
-    st.subheader("Charging Exports (CSV / OO PNG / Streaming MP4)")
-    out_dir = st.session_state.export_dir
-    files = _ensure_cached_charging_exports(result, out_dir)
-    safe_res_name = _sanitize_filename(result.recipe_name)
-
-    e1, e2, e3 = st.columns(3)
-    with e1:
-        st.download_button(
-            "Download Charging Radial CSV",
-            data=files["chg_csv"].read_bytes(),
-            file_name=f"{safe_res_name}_charging_radial.csv",
-            mime="text/csv",
-        )
-    with e2:
-        st.download_button(
-            "Download Charging Summary PNG",
-            data=files["chg_png"].read_bytes(),
-            file_name=f"{safe_res_name}_charging_summary.png",
-            mime="image/png",
-        )
-    with e3:
-        vid_path: Path | None = st.session_state.latest_charging_video_path
-        if vid_path is not None and vid_path.exists():
-            st.download_button(
-                "Download Charging MP4",
-                data=vid_path.read_bytes(),
-                file_name=vid_path.name,
-                mime="video/mp4",
-            )
-        elif st.button("Stream Charging MP4 Now", disabled=is_running):
-            mp4_target = out_dir / f"{safe_res_name}_charging.mp4"
-            _submit_charging_job(mgr, recipe, machine, cfg, mp4_target)
-
-    if (
-        st.session_state.latest_charging_video_path is not None
-        and Path(st.session_state.latest_charging_video_path).exists()
-    ):
-        st.video(str(st.session_state.latest_charging_video_path))
 
 
 def _format_pct_delta(val: float) -> str:
@@ -1957,9 +1106,7 @@ def _render_por_comparison_page() -> None:
                 st.session_state.comparison_job_errors = []
                 for uf in uploaded_list:
                     try:
-                        bundle = _parse_uploaded_recipe_bytes(
-                            uf.name, uf.getvalue(), st.session_state.export_dir
-                        )
+                        bundle = parse_recipe_bytes(uf.name, uf.getvalue())
                         jid = mgr.submit_simulation(
                             bundle.recipe,
                             machine,
@@ -2183,7 +1330,7 @@ def _render_por_comparison_page() -> None:
 
     st.divider()
     out_dir: Path = st.session_state.export_dir
-    safe_por = _sanitize_filename(por_name)
+    safe_por = sanitize_output_name(por_name)
     sum_csv = export_comparison_summary_csv(out_dir / f"{safe_por}_comparison_summary.csv", report)
     rad_csv = export_comparison_radial_csv(out_dir / f"{safe_por}_comparison_radial.csv", report)
     dl1, dl2 = st.columns(2)
@@ -2320,9 +1467,7 @@ def _render_autotuner_page() -> None:
                         entry_recipe = recipe
                         entry_machine = machine
                         if rec_file is not None:
-                            bundle = _parse_uploaded_recipe_bytes(
-                                rec_file.name, rec_file.getvalue(), st.session_state.export_dir
-                            )
+                            bundle = parse_recipe_bytes(rec_file.name, rec_file.getvalue())
                             entry_recipe = bundle.recipe
                             entry_machine = bundle.machine_config
                         st.session_state.cal_dataset.append(
@@ -2679,7 +1824,7 @@ def _render_batch_export_page() -> None:
             tmp_in.mkdir(parents=True, exist_ok=True)
             added = 0
             for uf in up_files or []:
-                dst = tmp_in / f"{len(queue) + added + 1}_{_sanitize_filename(uf.name)}"
+                dst = tmp_in / f"{len(queue) + added + 1}_{sanitize_output_name(uf.name)}"
                 dst.write_bytes(uf.getvalue())
                 queue.append(BatchRecipeInput(name=Path(uf.name).stem, recipe_path=dst))
                 added += 1

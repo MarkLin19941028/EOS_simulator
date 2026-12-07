@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -14,7 +15,14 @@ import pytest
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import FluidProperties, MachineConfig, Process, Recipe, SpinParams, Step
 from eos_sim.core.units import m_to_mm
+from eos_sim.physics.preview import (
+    LivePreviewBundle,
+    PreviewFilmData,
+    build_live_preview_bundle,
+    build_live_preview_payload,
+)
 from eos_sim.physics.runner import SimulationResult, run_simulation
+from eos_sim.reporting.execution import SimulationRunSpec, VideoOutputSpec, execute_simulation
 from eos_sim.reporting.export import (
     export_radial_profile_csv,
     export_time_series_csv,
@@ -29,7 +37,6 @@ from eos_sim.reporting.video_stream import (
     export_simulation_video,
     write_keyframes_to_mp4,
 )
-from eos_sim.ui.live_preview import build_live_preview_payload
 
 
 def _sample_recipe() -> Recipe:
@@ -271,3 +278,70 @@ class TestLivePreviewExports:
         # Cyan #4ce8ff wafer rim / trajectory pixels -> BGR (255, 232, 76)
         cyan_mask = (img[:, :, 0] > 200) & (img[:, :, 1] > 180) & (img[:, :, 2] < 120)
         assert int(np.count_nonzero(cyan_mask)) > 100
+
+    def test_execute_simulation_wires_modules_videos_and_progress_file(self, tmp_path: Path) -> None:
+        cfg = SimConfig(grid_resolution=48, output_fps=10.0)
+        film_mp4 = tmp_path / "film.mp4"
+        etch_mp4 = tmp_path / "etch.mp4"
+        prog_json = tmp_path / "progress.json"
+
+        res = execute_simulation(
+            SimulationRunSpec(
+                recipe=_sample_recipe(),
+                machine_config=MachineConfig.eos(),
+                sim_config=cfg,
+                enabled_modules=("pre",),
+                video=VideoOutputSpec(
+                    film_path=film_mp4,
+                    etching_path=etch_mp4,
+                    frame_size=(160, 160),
+                ),
+                record_keyframes=False,
+                track_chemistry=False,
+                progress_file_path=prog_json,
+            )
+        )
+
+        assert set(res.module_outputs) == {"etching", "pre"}
+        assert np.any(res.final_chemical_freshness > 0.0)
+        assert film_mp4.exists() and film_mp4.stat().st_size > 0
+        assert etch_mp4.exists() and etch_mp4.stat().st_size > 0
+        assert prog_json.exists()
+        prog_data = json.loads(prog_json.read_text(encoding="utf-8"))
+        assert prog_data["progress"] == pytest.approx(1.0)
+
+    def test_typed_live_preview_bundle_decode_and_headless_exports(self, tmp_path: Path) -> None:
+        cfg = SimConfig(grid_resolution=48, nozzle_impact_radius_mm=5.0)
+        bundle = build_live_preview_bundle(
+            _sample_recipe(),
+            MachineConfig.eos(),
+            cfg,
+            include_film=True,
+            preview_grid_resolution=32,
+        )
+        assert isinstance(bundle, LivePreviewBundle)
+        assert isinstance(bundle.film, PreviewFilmData)
+
+        frames = bundle.film.decode_film_frames()
+        assert frames is not None
+        assert frames.shape == (len(bundle.film.times), bundle.film.gn, bundle.film.gn)
+        assert frames.dtype == np.uint8
+
+        rf = bundle.film.radial_frame(len(bundle.film.times) - 1)
+        assert len(rf.r_centers_mm) == len(rf.mean_um) == len(rf.std_um) == len(rf.counts)
+        assert rf.time_s == pytest.approx(bundle.film.times[-1])
+
+        mp4_out = render_live_preview_video_mp4(
+            tmp_path / "typed_bundle.mp4",
+            bundle,
+            show_film=True,
+            output_fps=10.0,
+            frame_size=(320, 240),
+        )
+        png_out = render_live_moving_pattern_png(
+            tmp_path / "typed_pattern.png",
+            bundle,
+            image_size=(320, 240),
+        )
+        assert mp4_out.exists() and mp4_out.stat().st_size > 0
+        assert png_out.exists() and png_out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"

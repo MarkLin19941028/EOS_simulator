@@ -11,10 +11,10 @@ from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import MachineConfig, Recipe
-from eos_sim.physics.charging import ChargingKeyframe, ChargingModule
-from eos_sim.physics.etching import EtchingKeyframe, EtchingModule
-from eos_sim.physics.pre import PREKeyframe, PREModule
-from eos_sim.physics.runner import CoupledPhysicsModule, FilmKeyframe, SimulationResult, run_simulation
+from eos_sim.physics.charging import ChargingKeyframe
+from eos_sim.physics.etching import EtchingKeyframe
+from eos_sim.physics.pre import PREKeyframe
+from eos_sim.physics.runner import CoupledPhysicsModule, FilmKeyframe, SimulationResult
 
 # 5-stop Viridis-like and Plasma-like RGB keyframes mapped to BGR for OpenCV
 _VIRIDIS_STOPS_RGB = np.array(
@@ -391,28 +391,25 @@ def export_simulation_video(
     initial_freshness: float = 0.0,
 ) -> tuple[SimulationResult, Path]:
     """Run simulation while streaming each frame directly to MP4 (constant memory)."""
-    machine = machine_config if machine_config is not None else MachineConfig.eos()
-    cfg = sim_config if sim_config is not None else SimConfig()
-    out_path = Path(filepath)
+    from eos_sim.reporting.execution import SimulationRunSpec, VideoOutputSpec, execute_simulation
 
-    with StreamingFilmVideoWriter(
-        out_path,
-        fps=cfg.output_fps,
-        frame_size=frame_size,
-        wafer_radius_mm=machine.wafer.radius_mm,
-        vmax_um=vmax_um,
-    ) as writer:
-        result = run_simulation(
-            recipe,
-            machine,
-            cfg,
-            modules=modules,
+    out_path = Path(filepath)
+    result = execute_simulation(
+        SimulationRunSpec(
+            recipe=recipe,
+            machine_config=machine_config,
+            sim_config=sim_config,
+            extra_modules=tuple(modules) if modules else (),
+            video=VideoOutputSpec(
+                film_path=out_path,
+                film_vmax_um=vmax_um,
+                frame_size=frame_size,
+            ),
             initial_film_thickness_um=initial_film_thickness_um,
             initial_freshness=initial_freshness,
-            frame_callback=writer.on_frame,
             record_keyframes=False,
         )
-
+    )
     return result, out_path
 
 
@@ -428,32 +425,25 @@ def export_etching_video(
     initial_freshness: float = 0.0,
 ) -> tuple[SimulationResult, Path]:
     """Run simulation with EtchingModule while streaming Etching frames directly to MP4."""
-    machine = machine_config if machine_config is not None else MachineConfig.eos()
-    cfg = sim_config if sim_config is not None else SimConfig()
-    out_path = Path(filepath)
+    from eos_sim.reporting.execution import SimulationRunSpec, VideoOutputSpec, execute_simulation
 
-    with StreamingEtchingVideoWriter(
-        out_path,
-        fps=cfg.output_fps,
-        frame_size=frame_size,
-        wafer_radius_mm=machine.wafer.radius_mm,
-        vmax_etch=vmax_etch,
-    ) as writer:
-        etch_mod = EtchingModule(
-            record_keyframes=False,
-            frame_callback=writer.on_frame,
-            frame_callback_fps=cfg.output_fps,
-        )
-        result = run_simulation(
-            recipe,
-            machine,
-            cfg,
-            modules=[etch_mod],
+    out_path = Path(filepath)
+    result = execute_simulation(
+        SimulationRunSpec(
+            recipe=recipe,
+            machine_config=machine_config,
+            sim_config=sim_config,
+            enabled_modules=("etching",),
+            video=VideoOutputSpec(
+                etching_path=out_path,
+                etching_vmax=vmax_etch,
+                frame_size=frame_size,
+            ),
             initial_film_thickness_um=initial_film_thickness_um,
             initial_freshness=initial_freshness,
             record_keyframes=False,
         )
-
+    )
     return result, out_path
 
 
@@ -469,32 +459,25 @@ def export_pre_video(
     initial_freshness: float = 0.0,
 ) -> tuple[SimulationResult, Path]:
     """Run simulation with PREModule while streaming Defect Map frames directly to MP4."""
-    machine = machine_config if machine_config is not None else MachineConfig.eos()
-    cfg = sim_config if sim_config is not None else SimConfig()
-    out_path = Path(filepath)
+    from eos_sim.reporting.execution import SimulationRunSpec, VideoOutputSpec, execute_simulation
 
-    with StreamingPREVideoWriter(
-        out_path,
-        fps=cfg.output_fps,
-        frame_size=frame_size,
-        wafer_radius_mm=machine.wafer.radius_mm,
-        vmax_dose=vmax_dose,
-    ) as writer:
-        pre_mod = PREModule(
-            record_keyframes=False,
-            frame_callback=writer.on_frame,
-            frame_callback_fps=cfg.output_fps,
-        )
-        result = run_simulation(
-            recipe,
-            machine,
-            cfg,
-            modules=[pre_mod],
+    out_path = Path(filepath)
+    result = execute_simulation(
+        SimulationRunSpec(
+            recipe=recipe,
+            machine_config=machine_config,
+            sim_config=sim_config,
+            enabled_modules=("pre",),
+            video=VideoOutputSpec(
+                pre_path=out_path,
+                pre_vmax=vmax_dose,
+                frame_size=frame_size,
+            ),
             initial_film_thickness_um=initial_film_thickness_um,
             initial_freshness=initial_freshness,
             record_keyframes=False,
         )
-
+    )
     return result, out_path
 
 
@@ -510,32 +493,25 @@ def export_charging_video(
     initial_freshness: float = 0.0,
 ) -> tuple[SimulationResult, Path]:
     """Run simulation with ChargingModule while streaming KPFM frames directly to MP4."""
-    machine = machine_config if machine_config is not None else MachineConfig.eos()
-    cfg = sim_config if sim_config is not None else SimConfig()
-    out_path = Path(filepath)
+    from eos_sim.reporting.execution import SimulationRunSpec, VideoOutputSpec, execute_simulation
 
-    with StreamingChargingVideoWriter(
-        out_path,
-        fps=cfg.output_fps,
-        frame_size=frame_size,
-        wafer_radius_mm=machine.wafer.radius_mm,
-        vmax_abs_v=vmax_abs_v,
-    ) as writer:
-        chg_mod = ChargingModule(
-            record_keyframes=False,
-            frame_callback=writer.on_frame,
-            frame_callback_fps=cfg.output_fps,
-        )
-        result = run_simulation(
-            recipe,
-            machine,
-            cfg,
-            modules=[chg_mod],
+    out_path = Path(filepath)
+    result = execute_simulation(
+        SimulationRunSpec(
+            recipe=recipe,
+            machine_config=machine_config,
+            sim_config=sim_config,
+            enabled_modules=("charging",),
+            video=VideoOutputSpec(
+                charging_path=out_path,
+                charging_vmax_v=vmax_abs_v,
+                frame_size=frame_size,
+            ),
             initial_film_thickness_um=initial_film_thickness_um,
             initial_freshness=initial_freshness,
             record_keyframes=False,
         )
-
+    )
     return result, out_path
 
 

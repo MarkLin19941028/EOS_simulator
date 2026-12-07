@@ -5,9 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 import threading
-import time
 from typing import Callable, Literal, Sequence
-import uuid
 
 from eos_sim.calibration.engine import run_calibration, run_sensitivity_analysis
 from eos_sim.calibration.models import (
@@ -19,6 +17,7 @@ from eos_sim.calibration.models import (
     TuningParameterSpec,
 )
 from eos_sim.core.config import SimConfig
+from eos_sim.core.jobs import JobLauncher, ThreadJobRecord, ThreadJobStore
 from eos_sim.core.models import MachineConfig
 
 CalibrationJobKind = Literal["calibration", "sensitivity"]
@@ -31,6 +30,7 @@ class CalibrationJobStatus(str, Enum):
     RUNNING = "RUNNING"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
 
 
 @dataclass(frozen=True)
@@ -49,58 +49,23 @@ class CalibrationJobSnapshot:
 
 
 @dataclass
-class _CalibrationJobEntry:
-    job_id: str
+class _CalibrationJobMeta:
     job_kind: CalibrationJobKind
     total_trials: int
-    submitted_at: float
-    status: CalibrationJobStatus = CalibrationJobStatus.PENDING
     completed_trials: int = 0
     best_loss: float | None = None
-    error: str | None = None
-    finished_at: float | None = None
-    calibration_result: CalibrationResult | None = None
-    sensitivity_report: SensitivityReport | None = None
+
+
+_CalibrationResultPayload = CalibrationResult | SensitivityReport
 
 
 class CalibrationJobManager:
     """Thread-backed manager allowing run_calibration to spawn ProcessPoolExecutor cleanly."""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._jobs: dict[str, _CalibrationJobEntry] = {}
-
-    def _launch_job(
-        self,
-        job_kind: CalibrationJobKind,
-        total_trials: int,
-        runner: Callable[[_CalibrationJobEntry], None],
-    ) -> str:
-        job_id = uuid.uuid4().hex[:12]
-        entry = _CalibrationJobEntry(
-            job_id=job_id,
-            job_kind=job_kind,
-            total_trials=total_trials,
-            submitted_at=time.monotonic(),
-            status=CalibrationJobStatus.RUNNING,
+    def __init__(self, *, launcher: JobLauncher | None = None) -> None:
+        self._store: ThreadJobStore[_CalibrationJobMeta, _CalibrationResultPayload] = (
+            ThreadJobStore(launcher=launcher)
         )
-        with self._lock:
-            self._jobs[job_id] = entry
-
-        def _worker() -> None:
-            try:
-                runner(entry)
-                with self._lock:
-                    entry.status = CalibrationJobStatus.COMPLETED
-                    entry.finished_at = time.monotonic()
-            except Exception as exc:
-                with self._lock:
-                    entry.error = f"{type(exc).__name__}: {exc}"
-                    entry.status = CalibrationJobStatus.FAILED
-                    entry.finished_at = time.monotonic()
-
-        threading.Thread(target=_worker, daemon=True, name=f"{job_kind}-{job_id}").start()
-        return job_id
 
     def submit_calibration(
         self,
@@ -123,13 +88,17 @@ class CalibrationJobManager:
         """Start an asynchronous Optuna calibration job and return its job_id."""
         dataset_copy = list(dataset)
         params_copy = list(parameters) if parameters is not None else None
+        meta = _CalibrationJobMeta(job_kind="calibration", total_trials=n_trials)
 
-        def _run(entry: _CalibrationJobEntry) -> None:
+        def _run(
+            record: ThreadJobRecord[_CalibrationJobMeta, _CalibrationResultPayload],
+            lock: threading.Lock,
+        ) -> tuple[CalibrationResult, bool]:
             def _progress(done: int, total: int, best: float) -> None:
-                with self._lock:
-                    entry.completed_trials = done
-                    entry.total_trials = total
-                    entry.best_loss = best
+                with lock:
+                    record.meta.completed_trials = done
+                    record.meta.total_trials = total
+                    record.meta.best_loss = best
 
             res = run_calibration(
                 dataset_copy,
@@ -147,13 +116,14 @@ class CalibrationJobManager:
                 seed=seed,
                 pre_seed=pre_seed,
                 progress_callback=_progress,
+                cancel_event=record.cancel_event,
             )
-            with self._lock:
-                entry.calibration_result = res
-                entry.completed_trials = res.n_trials_completed
-                entry.best_loss = res.best_train_nrmse
+            with lock:
+                record.meta.completed_trials = res.n_trials_completed
+                record.meta.best_loss = res.best_train_nrmse
+            return res, record.cancel_event.is_set()
 
-        return self._launch_job("calibration", n_trials, _run)
+        return self._store.submit(meta, _run, name_prefix="calibration")
 
     def submit_sensitivity(
         self,
@@ -174,8 +144,12 @@ class CalibrationJobManager:
         """Start an asynchronous OAT sensitivity screening job."""
         dataset_copy = list(dataset)
         params_copy = list(parameters) if parameters is not None else None
+        meta = _CalibrationJobMeta(job_kind="sensitivity", total_trials=1)
 
-        def _run(entry: _CalibrationJobEntry) -> None:
+        def _run(
+            record: ThreadJobRecord[_CalibrationJobMeta, _CalibrationResultPayload],
+            lock: threading.Lock,
+        ) -> tuple[SensitivityReport, bool]:
             report = run_sensitivity_analysis(
                 dataset_copy,
                 base_config,
@@ -189,48 +163,61 @@ class CalibrationJobManager:
                 dt_macro_s=dt_macro_s,
                 initial_film_thickness_um=initial_film_thickness_um,
                 pre_seed=pre_seed,
+                cancel_event=record.cancel_event,
             )
-            with self._lock:
-                entry.sensitivity_report = report
-                entry.completed_trials = 1
-                entry.best_loss = report.baseline_loss
+            with lock:
+                record.meta.completed_trials = 1
+                record.meta.best_loss = report.baseline_loss
+            return report, record.cancel_event.is_set()
 
-        return self._launch_job("sensitivity", 1, _run)
+        return self._store.submit(meta, _run, name_prefix="sensitivity")
+
+    def cancel(self, job_id: str) -> bool:
+        """Signal cancellation for an active calibration or sensitivity job."""
+        return self._store.cancel(job_id)
 
     def get_snapshot(self, job_id: str) -> CalibrationJobSnapshot:
         """Return an immutable snapshot for a submitted calibration or sensitivity job."""
-        with self._lock:
-            entry = self._jobs.get(job_id)
-            if entry is None:
-                raise KeyError(f"Unknown calibration job_id: {job_id!r}")
-            return CalibrationJobSnapshot(
-                job_id=entry.job_id,
-                job_kind=entry.job_kind,
-                status=entry.status,
-                completed_trials=entry.completed_trials,
-                total_trials=entry.total_trials,
-                best_loss=entry.best_loss,
-                error=entry.error,
-                submitted_at=entry.submitted_at,
-                finished_at=entry.finished_at,
-            )
+        return self._store.read_record(
+            job_id,
+            "calibration",
+            lambda rec: CalibrationJobSnapshot(
+                job_id=rec.job_id,
+                job_kind=rec.meta.job_kind,
+                status=CalibrationJobStatus(rec.status.value),
+                completed_trials=rec.meta.completed_trials,
+                total_trials=rec.meta.total_trials,
+                best_loss=rec.meta.best_loss,
+                error=rec.error,
+                submitted_at=rec.submitted_at,
+                finished_at=rec.finished_at,
+            ),
+        )
 
     def get_calibration_result(self, job_id: str) -> CalibrationResult:
         """Return the CalibrationResult of a completed calibration job."""
-        with self._lock:
-            entry = self._jobs.get(job_id)
-            if entry is None:
-                raise KeyError(f"Unknown calibration job_id: {job_id!r}")
-            if entry.calibration_result is None:
-                raise RuntimeError(f"Job {job_id!r} has no calibration result (status={entry.status})")
-            return entry.calibration_result
+
+        def _read(
+            rec: ThreadJobRecord[_CalibrationJobMeta, _CalibrationResultPayload],
+        ) -> CalibrationResult:
+            if not isinstance(rec.result, CalibrationResult):
+                raise RuntimeError(
+                    f"Job {job_id!r} has no calibration result (status={CalibrationJobStatus(rec.status.value)})"
+                )
+            return rec.result
+
+        return self._store.read_record(job_id, "calibration", _read)
 
     def get_sensitivity_report(self, job_id: str) -> SensitivityReport:
         """Return the SensitivityReport of a completed sensitivity job."""
-        with self._lock:
-            entry = self._jobs.get(job_id)
-            if entry is None:
-                raise KeyError(f"Unknown calibration job_id: {job_id!r}")
-            if entry.sensitivity_report is None:
-                raise RuntimeError(f"Job {job_id!r} has no sensitivity report (status={entry.status})")
-            return entry.sensitivity_report
+
+        def _read(
+            rec: ThreadJobRecord[_CalibrationJobMeta, _CalibrationResultPayload],
+        ) -> SensitivityReport:
+            if not isinstance(rec.result, SensitivityReport):
+                raise RuntimeError(
+                    f"Job {job_id!r} has no sensitivity report (status={CalibrationJobStatus(rec.status.value)})"
+                )
+            return rec.result
+
+        return self._store.read_record(job_id, "calibration", _read)

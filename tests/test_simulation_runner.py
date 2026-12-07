@@ -5,11 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 import subprocess
 import sys
+import threading
 
 import numpy as np
 import pytest
 
 from eos_sim.core.config import SimConfig
+from eos_sim.core.kinematics import build_kinematics_timeline
 from eos_sim.core.models import (
     FluidProperties,
     MachineConfig,
@@ -19,12 +21,17 @@ from eos_sim.core.models import (
     Step,
 )
 from eos_sim.core.recipe_io import load_legacy_recipe
+from eos_sim.physics.film_solver import ContinuumFilmSolver
+from eos_sim.physics.radial import build_wafer_grid
 from eos_sim.physics.runner import (
     FilmKeyframe,
+    FluidSICache,
     MassBalanceSummary,
     SimulationResult,
     TimeSeriesDiagnostics,
+    build_coupled_module,
     run_simulation,
+    step_film_interval,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -270,10 +277,10 @@ class TestPORIntegrationAndHeadless:
     def test_physics_package_has_zero_gui_imports(self) -> None:
         code = (
             "import sys, eos_sim, eos_sim.physics, eos_sim.physics.radial, "
-            "eos_sim.physics.film_solver, eos_sim.physics.runner; "
-            "forbidden = {'tkinter', '_tkinter', 'streamlit', 'PyQt5', 'PyQt6', 'PySide6', 'matplotlib'}; "
+            "eos_sim.physics.film_solver, eos_sim.physics.runner, eos_sim.physics.preview; "
+            "forbidden = {'tkinter', '_tkinter', 'streamlit', 'PyQt5', 'PyQt6', 'PySide6', 'matplotlib', 'cv2'}; "
             "found = sorted(forbidden & set(sys.modules)); "
-            "assert not found, f'Forbidden GUI imports detected: {found}'"
+            "assert not found, f'Forbidden GUI/cv2 imports detected: {found}'"
         )
         proc = subprocess.run(
             [sys.executable, "-c", code],
@@ -282,3 +289,70 @@ class TestPORIntegrationAndHeadless:
             check=False,
         )
         assert proc.returncode == 0, proc.stderr or proc.stdout
+
+    def test_build_coupled_module_registry_and_unknown_error(self) -> None:
+        for name in ("etching", "pre", "charging"):
+            mod = build_coupled_module(name, record_keyframes=False)
+            assert mod.name == name
+
+        with pytest.raises(ValueError, match="Unsupported coupled physics module"):
+            build_coupled_module("thermal")
+
+    def test_step_film_interval_respects_cancel_event_and_adaptive_substeps(self) -> None:
+        recipe = Recipe(
+            name="offcenter_high_rpm",
+            spin_dir="ccw",
+            processes=[
+                Process(
+                    arm_id=1,
+                    flow_rate_ml_min=1000.0,
+                    total_duration_s=3.0,
+                    spin_params=SpinParams(mode="Simple", rpm=1500.0),
+                    steps=[Step(pos=60.0, speed=100.0), Step(pos=60.0, speed=100.0)],
+                    fluid=FluidProperties.diw(),
+                )
+            ],
+        )
+        machine = MachineConfig.eos()
+        cfg = SimConfig(grid_resolution=48)
+        cfg_si = cfg.to_si()
+        grid = build_wafer_grid(resolution=cfg_si.grid_resolution, wafer_radius_m=machine.to_si().wafer.radius_m)
+        timeline = build_kinematics_timeline(recipe, machine, cfg)
+        solver = ContinuumFilmSolver(grid=grid, sim_config_si=cfg_si)
+        fluid_cache = FluidSICache()
+
+        substep_count = 0
+
+        def _count_substeps(*_args: object) -> None:
+            nonlocal substep_count
+            substep_count += 1
+
+        last_kin = step_film_interval(
+            solver,
+            timeline,
+            fluid_cache,
+            2.5,
+            0.1,
+            sigma_m=cfg_si.nozzle_impact_radius_m,
+            max_dt_s=0.05,
+            max_dtheta_rad=0.08,
+            max_substeps=256,
+            on_substep=_count_substeps,
+        )
+        assert last_kin is not None
+        assert substep_count > 12
+
+        cancel = threading.Event()
+        cancel.set()
+        assert (
+            step_film_interval(
+                solver,
+                timeline,
+                fluid_cache,
+                2.5,
+                0.05,
+                sigma_m=cfg_si.nozzle_impact_radius_m,
+                cancel_event=cancel,
+            )
+            is None
+        )

@@ -224,8 +224,7 @@ def build_valid_wafer_mask(grid: WaferGrid, edge_exclusion_mm: float = 0.0) -> N
             f"edge_exclusion_mm ({edge_exclusion_mm}) must be smaller than wafer radius "
             f"({m_to_mm(grid.wafer_radius_m):.2f} mm)"
         )
-    valid_radius_m = grid.wafer_radius_m - ee_m
-    return np.asarray(grid.wafer_mask & (grid.r_m <= valid_radius_m + 1.0e-12), dtype=np.bool_)
+    return grid.valid_mask(edge_exclusion_mm)
 
 
 def validate_grid_alignment(por_grid: WaferGrid, candidate_grid: WaferGrid) -> None:

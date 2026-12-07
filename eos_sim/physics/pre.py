@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 from eos_sim.core.config import SimConfigSI
 from eos_sim.core.kinematics import KinematicsState
 from eos_sim.core.units import m_to_mm, mm_to_m
+from eos_sim.physics.cadence import StepCadenceRecorder
 from eos_sim.physics.film_solver import FilmSolverState
 from eos_sim.physics.radial import RadialProfile, WaferGrid, compute_radial_profile
 
@@ -191,18 +192,6 @@ def _update_defects_kernel(
     return removed_count
 
 
-def _to_nozzle_mm_tuple(kin_state: KinematicsState) -> tuple[float, float] | None:
-    if kin_state.nozzle_pos_wafer_mm is None:
-        return None
-    return (float(kin_state.nozzle_pos_wafer_mm[0]), float(kin_state.nozzle_pos_wafer_mm[1]))
-
-
-def _advance_cadence(next_t: float, elapsed_s: float, interval_s: float) -> float:
-    while next_t <= elapsed_s + 1.0e-12:
-        next_t += interval_s
-    return next_t
-
-
 class PREModule:
     """CoupledPhysicsModule predicting dt-invariant PRE% and reproducible Defect Maps."""
 
@@ -215,9 +204,11 @@ class PREModule:
         frame_callback: Callable[[PREKeyframe], None] | None = None,
         frame_callback_fps: float | None = None,
     ) -> None:
-        self._record_keyframes = record_keyframes
-        self._frame_callback = frame_callback
-        self._frame_callback_fps = frame_callback_fps
+        self._cadence = StepCadenceRecorder[PREKeyframe](
+            record_keyframes=record_keyframes,
+            frame_callback=frame_callback,
+            frame_callback_fps=frame_callback_fps,
+        )
 
         self._dose: NDArray[np.float64] | None = None
         self._instant_rate: NDArray[np.float64] | None = None
@@ -230,27 +221,9 @@ class PREModule:
         self._rng: np.random.Generator | None = None
         self._seed: int = 0
 
-        self._elapsed_s: float = 0.0
         self._pre_pct: float = 0.0
         self._removed_count: int = 0
-        self._last_rpm: float = 0.0
-        self._last_nozzle_mm: tuple[float, float] | None = None
-
-        self._time_history: list[float] = []
         self._pre_history: list[float] = []
-        self._keyframes: list[PREKeyframe] = []
-
-        self._next_log_s: float = 0.0
-        self._next_kf_s: float = 0.0
-        self._next_cb_s: float = 0.0
-
-    def _callback_interval_s(self, sim_config_si: SimConfigSI) -> float:
-        cb_fps = (
-            self._frame_callback_fps
-            if self._frame_callback_fps is not None
-            else sim_config_si.output_fps
-        )
-        return 1.0 / max(1.0e-6, cb_fps)
 
     def _make_keyframe(
         self,
@@ -305,22 +278,8 @@ class PREModule:
         self._dose = np.zeros((n, n), dtype=np.float64)
         self._instant_rate = np.zeros((n, n), dtype=np.float64)
         self._init_particles(grid, sim_config_si)
-
-        self._time_history = [0.0]
         self._pre_history = [0.0]
-        self._next_log_s = sim_config_si.report_log_interval_s
-
-        kf_interval = 1.0 / max(1.0e-6, sim_config_si.keyframe_fps)
-        cb_interval = self._callback_interval_s(sim_config_si)
-
-        if self._record_keyframes or self._frame_callback is not None:
-            kf0 = self._make_keyframe(0.0, kin_state.rpm, _to_nozzle_mm_tuple(kin_state))
-            if self._record_keyframes:
-                self._keyframes.append(kf0)
-                self._next_kf_s = kf_interval
-            if self._frame_callback is not None:
-                self._frame_callback(kf0)
-                self._next_cb_s = cb_interval
+        self._cadence.start(kin_state, sim_config_si, self._make_keyframe)
 
     def on_step(
         self,
@@ -405,31 +364,8 @@ class PREModule:
         total_n = self._state.shape[0]
         self._pre_pct = (100.0 * removed / float(total_n)) if total_n > 0 else 0.0
 
-        self._elapsed_s += float(dt_s)
-        self._last_rpm = kin_state.rpm
-        self._last_nozzle_mm = _to_nozzle_mm_tuple(kin_state)
-
-        if self._elapsed_s + 1.0e-12 >= self._next_log_s:
-            self._time_history.append(self._elapsed_s)
+        if self._cadence.record_step(dt_s, kin_state, sim_config_si, self._make_keyframe):
             self._pre_history.append(self._pre_pct)
-            self._next_log_s = _advance_cadence(
-                self._next_log_s, self._elapsed_s, sim_config_si.report_log_interval_s
-            )
-
-        need_kf = self._record_keyframes and (self._elapsed_s + 1.0e-12 >= self._next_kf_s)
-        need_cb = self._frame_callback is not None and (
-            self._elapsed_s + 1.0e-12 >= self._next_cb_s
-        )
-        if need_kf or need_cb:
-            kf = self._make_keyframe(self._elapsed_s, self._last_rpm, self._last_nozzle_mm)
-            if need_kf:
-                self._keyframes.append(kf)
-                kf_interval = 1.0 / max(1.0e-6, sim_config_si.keyframe_fps)
-                self._next_kf_s = _advance_cadence(self._next_kf_s, self._elapsed_s, kf_interval)
-            if need_cb and self._frame_callback is not None:
-                self._frame_callback(kf)
-                cb_interval = self._callback_interval_s(sim_config_si)
-                self._next_cb_s = _advance_cadence(self._next_cb_s, self._elapsed_s, cb_interval)
 
     def finalize(self, grid: WaferGrid, sim_config_si: SimConfigSI) -> PREResult:
         """Compute final radial cleaning dose profile and defect statistics."""
@@ -437,8 +373,6 @@ class PREModule:
             self._dose = np.zeros((grid.resolution, grid.resolution), dtype=np.float64)
             self._instant_rate = np.zeros((grid.resolution, grid.resolution), dtype=np.float64)
             self._init_particles(grid, sim_config_si)
-            self._time_history = [0.0]
-            self._pre_history = [0.0]
 
         assert self._px_m is not None
         assert self._py_m is not None
@@ -453,16 +387,8 @@ class PREModule:
         self._removed_count = removed_n
         self._pre_pct = pre_pct
 
-        if not self._time_history or self._elapsed_s > self._time_history[-1] + 1.0e-12:
-            self._time_history.append(self._elapsed_s)
+        if self._cadence.finalize(self._make_keyframe):
             self._pre_history.append(pre_pct)
-
-        if self._record_keyframes and (
-            not self._keyframes or self._elapsed_s > self._keyframes[-1].time_s + 1.0e-12
-        ):
-            self._keyframes.append(
-                self._make_keyframe(self._elapsed_s, self._last_rpm, self._last_nozzle_mm)
-            )
 
         radial_dose = compute_radial_profile(
             self._dose,
@@ -482,9 +408,9 @@ class PREModule:
             final_defect_y_mm=(self._py_m * scale_mm).astype(np.float64),
             final_defect_dp_nm=self._dp_nm.copy(),
             final_defect_state=self._state.copy(),
-            time_s=np.asarray(self._time_history, dtype=np.float64),
+            time_s=np.asarray(self._cadence.time_history, dtype=np.float64),
             pre_pct_history=np.asarray(self._pre_history, dtype=np.float64),
-            keyframes=tuple(self._keyframes),
+            keyframes=tuple(self._cadence.keyframes),
             seed=self._seed,
             initial_defect_r_mm=self._init_r_mm.copy(),
         )

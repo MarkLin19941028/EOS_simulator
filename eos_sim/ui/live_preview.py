@@ -1,335 +1,45 @@
 """HTML5 Canvas 60 FPS live recipe simulation & Moving Pattern preview.
 
-Authoritative thin-film physics and async preview management live in
-``eos_sim.physics.preview``; this module handles UI payload assembly and Canvas rendering.
+Authoritative thin-film physics, trajectory coverage, and async preview management
+live in ``eos_sim.physics.preview``; this module is the browser JS adapter.
 """
 
 from __future__ import annotations
 
 import json
-import math
-from typing import Any, Sequence
+from typing import Any
 
-import numpy as np
-
-from eos_sim.core.config import SimConfig
-from eos_sim.core.kinematics import ArmState, build_kinematics_timeline
-from eos_sim.core.models import MachineConfig, Recipe
 from eos_sim.physics.preview import (
+    LivePreviewBundle,
     LivePreviewFilmManager,
     PreviewFilmData,
     PreviewJobState,
     PreviewJobStatus,
+    PreviewRadialFrame,
+    build_live_preview_bundle,
+    build_live_preview_payload,
     compute_live_preview_film,
+    compute_live_preview_film_data,
+    compute_nozzle_coverage_series,
 )
 
 __all__ = [
+    "LivePreviewBundle",
     "LivePreviewFilmManager",
     "PreviewFilmData",
     "PreviewJobState",
     "PreviewJobStatus",
+    "PreviewRadialFrame",
+    "build_live_preview_bundle",
     "build_live_preview_payload",
     "compute_live_preview_film",
+    "compute_live_preview_film_data",
     "compute_nozzle_coverage_series",
     "render_live_preview_component",
     "render_live_preview_html",
 ]
 
 _LIVE_PREVIEW_COMPONENT: Any = None
-
-
-def _stamp_disk_numpy(
-    covered: np.ndarray, px: int, py: int, r_px: int, grid_size: int
-) -> None:
-    y0 = max(0, py - r_px)
-    y1 = min(grid_size, py + r_px + 1)
-    x0 = max(0, px - r_px)
-    x1 = min(grid_size, px + r_px + 1)
-    if x0 >= x1 or y0 >= y1:
-        return
-    yy, xx = np.ogrid[y0:y1, x0:x1]
-    covered[y0:y1, x0:x1][(xx - px) ** 2 + (yy - py) ** 2 <= r_px * r_px] = 1
-
-
-def compute_nozzle_coverage_series(
-    f_proc: Sequence[int],
-    f_spray: Sequence[int],
-    f_ang: Sequence[float],
-    f_cx: Sequence[float | None],
-    f_cy: Sequence[float | None],
-    *,
-    wafer_radius_mm: float,
-    nozzle_radius_mm: float,
-    grid_size: int = 300,
-) -> list[float]:
-    """Compute cumulative non-overlapping nozzle swept area (%) over the wafer disc."""
-    n = len(f_proc)
-    if n == 0:
-        return []
-    r_mm = float(wafer_radius_mm)
-    if r_mm <= 0.0 or grid_size <= 1:
-        return [0.0] * n
-
-    coords = -r_mm + (np.arange(grid_size, dtype=np.float64) + 0.5) * (2.0 * r_mm / grid_size)
-    xx, yy = np.meshgrid(coords, coords, indexing="xy")
-    wafer_mask = (xx * xx + yy * yy) <= (r_mm * r_mm)
-    wafer_px = int(np.count_nonzero(wafer_mask))
-    if wafer_px <= 0:
-        return [0.0] * n
-
-    _cv2: Any
-    try:
-        import cv2 as _cv2  # type: ignore[import-untyped]
-    except Exception:
-        _cv2 = None
-
-    covered = np.zeros((grid_size, grid_size), dtype=np.uint8)
-    span_px = float(grid_size - 1)
-    inv_diam = 1.0 / (2.0 * r_mm)
-    r_px = max(1, int(round(max(0.0, float(nozzle_radius_mm)) * inv_diam * span_px)))
-    line_thick = max(1, 2 * r_px)
-
-    def to_px(cxi: float, cyi: float, ai: float) -> tuple[int, int]:
-        cos_a = math.cos(ai)
-        sin_a = math.sin(ai)
-        wx = cxi * cos_a + cyi * sin_a
-        wy = -cxi * sin_a + cyi * cos_a
-        px = int(round((wx + r_mm) * inv_diam * span_px))
-        py = int(round((r_mm - wy) * inv_diam * span_px))
-        return px, py
-
-    cov_series: list[float] = []
-    last_cov = 0.0
-    prev_pt: tuple[int, int] | None = None
-
-    for i in range(n):
-        spr = int(f_spray[i] or 0) == 1
-        cx = f_cx[i]
-        cy = f_cy[i]
-        if spr and cx is not None and cy is not None:
-            cont = (
-                i > 0
-                and int(f_spray[i - 1] or 0) == 1
-                and int(f_proc[i] or 0) == int(f_proc[i - 1] or 0)
-                and f_cx[i - 1] is not None
-                and f_cy[i - 1] is not None
-            )
-            if cont:
-                a0 = float(f_ang[i - 1] or 0.0)
-                a1 = float(f_ang[i] or 0.0)
-                cx0 = float(f_cx[i - 1])  # type: ignore[arg-type]
-                cy0 = float(f_cy[i - 1])  # type: ignore[arg-type]
-                cx1 = float(cx)
-                cy1 = float(cy)
-                d_ang = abs(a1 - a0)
-                sub_steps = max(1, min(256, math.ceil(d_ang / 0.08)))
-                if prev_pt is None:
-                    prev_pt = to_px(cx0, cy0, a0)
-                    if _cv2 is not None:
-                        _cv2.circle(covered, prev_pt, r_px, 1, thickness=-1)
-                    else:
-                        _stamp_disk_numpy(covered, prev_pt[0], prev_pt[1], r_px, grid_size)
-                for k in range(1, sub_steps + 1):
-                    u = k / sub_steps
-                    cxi = cx0 + (cx1 - cx0) * u
-                    cyi = cy0 + (cy1 - cy0) * u
-                    ai = a0 + (a1 - a0) * u
-                    cur_pt = to_px(cxi, cyi, ai)
-                    if _cv2 is not None:
-                        _cv2.line(covered, prev_pt, cur_pt, 1, thickness=line_thick)
-                        _cv2.circle(covered, cur_pt, r_px, 1, thickness=-1)
-                    else:
-                        seg_steps = max(
-                            1,
-                            int(math.ceil(math.hypot(cur_pt[0] - prev_pt[0], cur_pt[1] - prev_pt[1]) / max(1.0, r_px * 0.5))),
-                        )
-                        for s_idx in range(1, seg_steps + 1):
-                            su = s_idx / seg_steps
-                            ix = int(round(prev_pt[0] + (cur_pt[0] - prev_pt[0]) * su))
-                            iy = int(round(prev_pt[1] + (cur_pt[1] - prev_pt[1]) * su))
-                            _stamp_disk_numpy(covered, ix, iy, r_px, grid_size)
-                    prev_pt = cur_pt
-            else:
-                cur_pt = to_px(float(cx), float(cy), float(f_ang[i] or 0.0))
-                if _cv2 is not None:
-                    _cv2.circle(covered, cur_pt, r_px, 1, thickness=-1)
-                else:
-                    _stamp_disk_numpy(covered, cur_pt[0], cur_pt[1], r_px, grid_size)
-                prev_pt = cur_pt
-
-            covered_px = int(np.count_nonzero((covered > 0) & wafer_mask))
-            last_cov = max(last_cov, min(100.0, max(0.0, 100.0 * covered_px / float(wafer_px))))
-        else:
-            prev_pt = None
-        cov_series.append(round(last_cov, 2))
-
-    return cov_series
-
-
-def build_live_preview_payload(
-    recipe: Recipe,
-    machine: MachineConfig,
-    sim_config: SimConfig,
-    *,
-    fps: float = 30.0,
-    max_frames: int = 1800,
-    include_film: bool = True,
-    film_data: dict[str, Any] | None = None,
-    preview_grid_resolution: int = 56,
-) -> dict[str, Any]:
-    """Sample analytical kinematics timeline into a compact JSON-serializable payload."""
-    timeline = build_kinematics_timeline(recipe, machine, sim_config)
-    total_dur = max(0.0, float(timeline.total_duration_s))
-
-    running_intervals: dict[int, tuple[float, float, float]] = {}
-    for iv in timeline.intervals:
-        if iv.state == ArmState.RUNNING_PROCESS:
-            running_intervals[iv.process_index] = (iv.t_start_s, iv.t_end_s, iv.duration_s)
-
-    if total_dur <= 0.0:
-        times = [0.0]
-    else:
-        dt = max(1.0 / max(1.0, float(fps)), total_dur / max(1, max_frames))
-        times = []
-        t_cur = 0.0
-        while t_cur < total_dur - 1e-9:
-            times.append(t_cur)
-            t_cur += dt
-        times.append(total_dur)
-
-    f_t: list[float] = []
-    f_proc: list[int] = []
-    f_state: list[str] = []
-    f_step: list[str] = []
-    f_pt: list[float] = []
-    f_pd: list[float] = []
-    f_rpm: list[float] = []
-    f_ang: list[float] = []
-    f_arm: list[int] = []
-    f_spray: list[int] = []
-    f_flow: list[float] = []
-    f_evap: list[float] = []
-    f_visc: list[float] = []
-    f_dens: list[float] = []
-    f_cx: list[float | None] = []
-    f_cy: list[float | None] = []
-    f_wx: list[float | None] = []
-    f_wy: list[float | None] = []
-
-    for t in times:
-        st = timeline.sample(t)
-        proc_dur = (
-            float(recipe.processes[st.process_index].total_duration_s)
-            if 0 <= st.process_index < len(recipe.processes)
-            else 0.0
-        )
-        if st.state == ArmState.RUNNING_PROCESS and st.process_index in running_intervals:
-            t0, _, _ = running_intervals[st.process_index]
-            proc_elapsed = max(0.0, min(proc_dur, t - t0))
-        else:
-            proc_elapsed = 0.0
-
-        f_t.append(round(float(t), 3))
-        f_proc.append(st.process_index + 1)
-        f_state.append(st.state.value)
-        f_step.append(st.step_label or "")
-        f_pt.append(round(float(proc_elapsed), 3))
-        f_pd.append(round(float(proc_dur), 3))
-        f_rpm.append(round(float(st.rpm), 2))
-        f_ang.append(round(float(st.wafer_angle_rad), 4))
-        f_arm.append(st.active_arm_id)
-        f_spray.append(1 if st.is_spraying else 0)
-        f_flow.append(round(float(st.flow_rate_ml_min), 1))
-        f_evap.append(
-            round(float(st.fluid.evaporation_rate_um_s), 3) if st.fluid is not None else 0.0
-        )
-        f_visc.append(
-            round(float(st.fluid.viscosity_mpa_s), 3) if st.fluid is not None else 1.0
-        )
-        f_dens.append(
-            round(float(st.fluid.density_kg_m3), 1) if st.fluid is not None else 998.0
-        )
-
-        if st.nozzle_pos_chamber_mm is not None:
-            f_cx.append(round(float(st.nozzle_pos_chamber_mm[0]), 2))
-            f_cy.append(round(float(st.nozzle_pos_chamber_mm[1]), 2))
-        else:
-            f_cx.append(None)
-            f_cy.append(None)
-
-        if st.nozzle_pos_wafer_mm is not None:
-            f_wx.append(round(float(st.nozzle_pos_wafer_mm[0]), 2))
-            f_wy.append(round(float(st.nozzle_pos_wafer_mm[1]), 2))
-        else:
-            f_wx.append(None)
-            f_wy.append(None)
-
-    f_cov = compute_nozzle_coverage_series(
-        f_proc,
-        f_spray,
-        f_ang,
-        f_cx,
-        f_cy,
-        wafer_radius_mm=float(machine.wafer.radius_mm),
-        nozzle_radius_mm=float(sim_config.nozzle_impact_radius_mm),
-    )
-
-    film_payload = (
-        film_data
-        if film_data is not None
-        else (
-            compute_live_preview_film(
-                recipe,
-                machine,
-                sim_config,
-                preview_grid_resolution=preview_grid_resolution,
-            )
-            if include_film
-            else None
-        )
-    )
-
-    return {
-        "recipe_name": recipe.name,
-        "spin_dir": recipe.spin_dir,
-        "total_duration_s": round(total_dur, 4),
-        "wafer": {
-            "radius_mm": float(machine.wafer.radius_mm),
-            "notch_depth_mm": float(machine.wafer.notch_depth_mm),
-            "notch_half_width_mm": float(machine.wafer.notch_half_width_mm),
-            "nozzle_impact_radius_mm": float(sim_config.nozzle_impact_radius_mm),
-        },
-        "arms": [
-            {
-                "arm_id": arm.arm_id,
-                "pivot_mm": [round(float(arm.pivot_mm[0]), 2), round(float(arm.pivot_mm[1]), 2)],
-                "home_mm": [round(float(arm.home_mm[0]), 2), round(float(arm.home_mm[1]), 2)],
-            }
-            for _, arm in sorted(machine.arms.items())
-        ],
-        "frames": {
-            "t": f_t,
-            "proc": f_proc,
-            "state": f_state,
-            "step": f_step,
-            "pt": f_pt,
-            "pd": f_pd,
-            "rpm": f_rpm,
-            "ang": f_ang,
-            "arm": f_arm,
-            "spray": f_spray,
-            "flow": f_flow,
-            "evap": f_evap,
-            "visc": f_visc,
-            "dens": f_dens,
-            "cx": f_cx,
-            "cy": f_cy,
-            "wx": f_wx,
-            "wy": f_wy,
-            "cov": f_cov,
-        },
-        "film": film_payload,
-    }
 
 
 _PREVIEW_CSS = """
@@ -2005,7 +1715,7 @@ def _get_live_preview_component() -> Any:
 
 
 def render_live_preview_component(
-    payload: dict[str, Any],
+    payload: LivePreviewBundle | dict[str, Any],
     *,
     initial_show_film: bool = True,
     initial_speed: float = 1.0,
@@ -2014,10 +1724,11 @@ def render_live_preview_component(
     key: str = "live_preview_widget",
 ) -> dict[str, Any] | None:
     """Mount the interactive live preview v2 component and return any triggered export action."""
+    payload_dict = payload.to_js_dict() if isinstance(payload, LivePreviewBundle) else payload
     comp = _get_live_preview_component()
     result = comp(
         data={
-            "payload": payload,
+            "payload": payload_dict,
             "initial_show_film": bool(initial_show_film),
             "initial_speed": float(initial_speed),
             "canvas_height_px": max(240, int(canvas_height_px)),
@@ -2031,12 +1742,13 @@ def render_live_preview_component(
 
 
 def render_live_preview_html(
-    payload: dict[str, Any],
+    payload: LivePreviewBundle | dict[str, Any],
     *,
     canvas_height_px: int = 410,
 ) -> str:
     """Render a self-contained 60 FPS HTML5 Canvas widget for chamber simulation and Moving Pattern."""
-    payload_json = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+    payload_dict = payload.to_js_dict() if isinstance(payload, LivePreviewBundle) else payload
+    payload_json = json.dumps(payload_dict, separators=(",", ":")).replace("</", "<\\/")
     height_px = max(240, canvas_height_px)
 
     template = """<!DOCTYPE html>

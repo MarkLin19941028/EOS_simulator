@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import math
+import threading
 from typing import Any, Callable, Protocol, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfig, SimConfigSI
-from eos_sim.core.kinematics import KinematicsState, build_kinematics_timeline
+from eos_sim.core.kinematics import (
+    KinematicsState,
+    KinematicsTimeline,
+    build_kinematics_timeline,
+    recommended_kinematic_substeps,
+)
 from eos_sim.core.models import FluidProperties, FluidPropertiesSI, MachineConfig, Recipe
 from eos_sim.core.units import m3_to_ml, m_to_mm, m_to_um, um_to_m
 from eos_sim.physics.film_solver import ContinuumFilmSolver, FilmSolverState
@@ -22,7 +27,8 @@ from eos_sim.physics.radial import (
 )
 
 _KINEMATIC_SUBSTEP_MAX_DT_S = 0.005
-_MAX_KINEMATIC_SUBSTEPS = 12
+_KINEMATIC_SUBSTEP_MAX_DTHETA_RAD = 0.08
+_MAX_KINEMATIC_SUBSTEPS = 128
 
 
 class CoupledPhysicsModule(Protocol):
@@ -205,6 +211,108 @@ def _mean_wafer_thickness_um(film_state: FilmSolverState, grid: WaferGrid) -> fl
     return float(np.mean(film_state.h_m[grid.wafer_mask]) * m_to_um(1.0))
 
 
+class FluidSICache:
+    """Memoizes FluidProperties -> FluidPropertiesSI conversions across simulation steps."""
+
+    def __init__(self, default_fluid: FluidProperties | None = None) -> None:
+        base_fluid = default_fluid if default_fluid is not None else FluidProperties.diw()
+        self.default_fluid_si = base_fluid.to_si()
+        self._cache: dict[tuple[Any, ...], FluidPropertiesSI] = {}
+
+    def get(self, kin_state: KinematicsState) -> FluidPropertiesSI:
+        """Return the SI fluid properties for a kinematic state, caching by property key."""
+        if kin_state.fluid is None:
+            return self.default_fluid_si
+        key = kin_state.fluid.cache_key()
+        cached = self._cache.get(key)
+        if cached is None:
+            cached = kin_state.fluid.to_si()
+            self._cache[key] = cached
+        return cached
+
+
+def build_coupled_module(
+    name: str,
+    *,
+    record_keyframes: bool = True,
+    frame_callback: Callable[[Any], None] | None = None,
+    frame_callback_fps: float | None = None,
+) -> CoupledPhysicsModule:
+    """Instantiate a registered CoupledPhysicsModule ('etching', 'pre', or 'charging') by name."""
+    if name == "etching":
+        from eos_sim.physics.etching import EtchingModule
+
+        return EtchingModule(
+            record_keyframes=record_keyframes,
+            frame_callback=frame_callback,
+            frame_callback_fps=frame_callback_fps,
+        )
+    if name == "pre":
+        from eos_sim.physics.pre import PREModule
+
+        return PREModule(
+            record_keyframes=record_keyframes,
+            frame_callback=frame_callback,
+            frame_callback_fps=frame_callback_fps,
+        )
+    if name == "charging":
+        from eos_sim.physics.charging import ChargingModule
+
+        return ChargingModule(
+            record_keyframes=record_keyframes,
+            frame_callback=frame_callback,
+            frame_callback_fps=frame_callback_fps,
+        )
+    raise ValueError(f"Unsupported coupled physics module: {name!r}")
+
+
+def step_film_interval(
+    solver: ContinuumFilmSolver,
+    timeline: KinematicsTimeline,
+    fluid_cache: FluidSICache,
+    t_start_s: float,
+    dt_seg_s: float,
+    *,
+    sigma_m: float,
+    max_dt_s: float = _KINEMATIC_SUBSTEP_MAX_DT_S,
+    max_dtheta_rad: float = _KINEMATIC_SUBSTEP_MAX_DTHETA_RAD,
+    max_substeps: int = _MAX_KINEMATIC_SUBSTEPS,
+    track_chemistry: bool = True,
+    update_derived: bool = True,
+    cancel_event: threading.Event | None = None,
+    on_substep: Callable[[float, float, FilmSolverState, KinematicsState], None] | None = None,
+) -> KinematicsState | None:
+    """Advance ContinuumFilmSolver over [t_start_s, t_start_s + dt_seg_s] with adaptive kinematic substepping."""
+    if dt_seg_s <= 0.0:
+        return timeline.sample(t_start_s)
+    n_kin = recommended_kinematic_substeps(
+        timeline,
+        t_start_s,
+        dt_seg_s,
+        max_dt_s=max_dt_s,
+        sigma_m=sigma_m,
+        max_dtheta_rad=max_dtheta_rad,
+        max_substeps=max_substeps,
+    )
+    sub_dt = dt_seg_s / float(n_kin)
+    sub_states = timeline.sample_substeps(t_start_s, dt_seg_s, n_kin)
+    for idx_sub, st in enumerate(sub_states):
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        solver.step(
+            dt_s=sub_dt,
+            omega_rad_s=st.omega_rad_s,
+            fluid_si=fluid_cache.get(st),
+            flow_rate_m3_s=st.flow_rate_m3_s,
+            nozzle_pos_wafer_m=st.nozzle_pos_wafer_m,
+            track_chemistry=track_chemistry,
+            update_derived=update_derived,
+        )
+        if on_substep is not None:
+            on_substep(t_start_s + (idx_sub + 1) * sub_dt, sub_dt, solver.state(), st)
+    return sub_states[-1]
+
+
 def run_simulation(
     recipe: Recipe,
     machine_config: MachineConfig | None = None,
@@ -240,22 +348,11 @@ def run_simulation(
         initial_freshness=initial_freshness,
     )
 
-    default_fluid_si = FluidProperties.diw().to_si()
-    fluid_si_cache: dict[tuple[Any, ...], FluidPropertiesSI] = {}
-
-    def get_fluid_si(kin_state: KinematicsState) -> FluidPropertiesSI:
-        if kin_state.fluid is None:
-            return default_fluid_si
-        key = kin_state.fluid.cache_key()
-        cached = fluid_si_cache.get(key)
-        if cached is None:
-            cached = kin_state.fluid.to_si()
-            fluid_si_cache[key] = cached
-        return cached
+    fluid_cache = FluidSICache()
 
     total_t = timeline.total_duration_s
     kin_0 = timeline.sample(0.0)
-    solver.update_derived_fields(omega_rad_s=kin_0.omega_rad_s, fluid_si=get_fluid_si(kin_0))
+    solver.update_derived_fields(omega_rad_s=kin_0.omega_rad_s, fluid_si=fluid_cache.get(kin_0))
     film_0 = solver.state()
     _, front_r_0 = compute_dry_out_front(film_0.wet_mask, grid)
 
@@ -283,34 +380,37 @@ def run_simulation(
         track_chemistry or any(getattr(m, "name", "") == "etching" for m in (modules or ()))
     )
 
+    def _handle_substep(
+        sub_t_end: float,
+        sub_dt_s: float,
+        film_sub: FilmSolverState,
+        kin_sub: KinematicsState,
+    ) -> None:
+        dry_tracker.update(sub_t_end, kin_sub, film_sub.wet_coverage_pct)
+        if modules:
+            for mod in modules:
+                mod.on_step(sub_dt_s, film_sub, kin_sub, grid, cfg_si)
+
     t_cursor = 0.0
     while t_cursor < total_t - 1.0e-12:
         step_dt = min(macro_dt, total_t - t_cursor)
-        n_kin_sub = max(
-            1,
-            min(_MAX_KINEMATIC_SUBSTEPS, math.ceil(step_dt / _KINEMATIC_SUBSTEP_MAX_DT_S)),
+        kin_cur = step_film_interval(
+            solver,
+            timeline,
+            fluid_cache,
+            t_cursor,
+            step_dt,
+            sigma_m=cfg_si.nozzle_impact_radius_m,
+            max_dt_s=_KINEMATIC_SUBSTEP_MAX_DT_S,
+            max_dtheta_rad=_KINEMATIC_SUBSTEP_MAX_DTHETA_RAD,
+            max_substeps=_MAX_KINEMATIC_SUBSTEPS,
+            track_chemistry=effective_track_chemistry,
+            update_derived=True,
+            on_substep=_handle_substep,
         )
-        sub_dt = step_dt / float(n_kin_sub)
-        sub_states = timeline.sample_substeps(t_cursor, step_dt, n_kin_sub)
-
-        for idx_sub, st in enumerate(sub_states):
-            fluid_si = get_fluid_si(st)
-            solver.step(
-                dt_s=sub_dt,
-                omega_rad_s=st.omega_rad_s,
-                fluid_si=fluid_si,
-                flow_rate_m3_s=st.flow_rate_m3_s,
-                nozzle_pos_wafer_m=st.nozzle_pos_wafer_m,
-                track_chemistry=effective_track_chemistry,
-            )
-            film_sub = solver.state()
-            dry_tracker.update(t_cursor + (idx_sub + 1) * sub_dt, st, film_sub.wet_coverage_pct)
-            if modules:
-                for mod in modules:
-                    mod.on_step(sub_dt, film_sub, st, grid, cfg_si)
+        assert kin_cur is not None
 
         t_cursor += step_dt
-        kin_cur = sub_states[-1]
         film_cur = solver.state()
 
         is_final_step = t_cursor >= total_t - 1.0e-12

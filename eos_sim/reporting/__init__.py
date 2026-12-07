@@ -28,6 +28,11 @@ from eos_sim.reporting.comparison import (
     extract_result_field,
     validate_grid_alignment,
 )
+from eos_sim.reporting.execution import (
+    SimulationRunSpec,
+    VideoOutputSpec,
+    execute_simulation,
+)
 from eos_sim.reporting.export import (
     export_charging_radial_csv,
     export_comparison_radial_csv,
@@ -79,15 +84,18 @@ __all__ = [
     "MetricSpec",
     "PORComparisonReport",
     "SUPPORTED_METRICS",
+    "SimulationRunSpec",
     "StreamingChargingVideoWriter",
     "StreamingEtchingVideoWriter",
     "StreamingFilmVideoWriter",
     "StreamingPREVideoWriter",
+    "VideoOutputSpec",
     "available_metrics_for_results",
     "build_valid_wafer_mask",
     "compare_fields_against_por",
     "compare_simulation_results",
     "compute_uniformity_stats",
+    "execute_simulation",
     "export_charging_radial_csv",
     "export_charging_video",
     "export_comparison_radial_csv",

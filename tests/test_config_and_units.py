@@ -76,7 +76,7 @@ class TestSimConfigAndRegistry:
         si = cfg.to_si()
         assert isinstance(si, SimConfigSI)
         assert si.edge_exclusion_m == pytest.approx(0.003)
-        assert si.critical_dewetting_thickness_m == pytest.approx(1e-6)
+        assert si.critical_dewetting_thickness_m == pytest.approx(3e-6)
         assert si.nozzle_impact_radius_m == pytest.approx(0.005)
         assert si.etching_saturation_thickness_m == pytest.approx(2e-5)
         assert si.charging_spray_radius_m == pytest.approx(0.002)

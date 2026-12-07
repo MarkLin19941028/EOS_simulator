@@ -4,26 +4,22 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import math
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
 
 from eos_sim.core.config import SimConfig
-from eos_sim.core.kinematics import (
-    KinematicsState,
-    build_kinematics_timeline,
-    recommended_kinematic_substeps,
-)
-from eos_sim.core.models import FluidProperties, FluidPropertiesSI, MachineConfig, Recipe
-from eos_sim.core.units import m_to_mm, mm_to_m
+from eos_sim.core.kinematics import ArmState, build_kinematics_timeline
+from eos_sim.core.models import MachineConfig, Recipe
 from eos_sim.physics.film_solver import ContinuumFilmSolver
-from eos_sim.physics.radial import WaferGrid, build_wafer_grid
+from eos_sim.physics.radial import RadialBinner, WaferGrid, build_wafer_grid
+from eos_sim.physics.runner import FluidSICache, step_film_interval
 
 
 class PreviewJobState(str, Enum):
@@ -33,6 +29,17 @@ class PreviewJobState(str, Enum):
     RUNNING = "running"
     READY = "ready"
     ERROR = "error"
+
+
+@dataclass(frozen=True)
+class PreviewRadialFrame:
+    """Typed radial profile slice at one preview film keyframe timestamp."""
+
+    time_s: float
+    r_centers_mm: tuple[float, ...]
+    mean_um: tuple[float, ...]
+    std_um: tuple[float, ...]
+    counts: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -56,6 +63,70 @@ class PreviewFilmData:
     min_thickness_um: tuple[float, ...]
     max_thickness_um: tuple[float, ...]
     mean_thickness_um: tuple[float, ...]
+
+    def decode_film_frames(self) -> NDArray[np.uint8] | None:
+        """Decode base64 quantized film keyframes into a (n_frames, gn, gn) uint8 array."""
+        if not self.frames_b64 or not self.times or self.gn <= 0:
+            return None
+        n_frames = len(self.times)
+        expected = n_frames * self.gn * self.gn
+        raw_bytes = base64.b64decode(self.frames_b64)
+        if len(raw_bytes) < expected:
+            return None
+        return np.frombuffer(raw_bytes[:expected], dtype=np.uint8).reshape(
+            (n_frames, self.gn, self.gn)
+        )
+
+    def radial_frame(self, frame_idx: int) -> PreviewRadialFrame:
+        """Decode and return the radial thickness statistics at the clamped keyframe index."""
+        n_bins = len(self.radial_r_mm)
+        n_frames = max(1, len(self.times))
+        f_idx = max(0, min(n_frames - 1, int(frame_idx)))
+        t_val = float(self.times[f_idx]) if self.times else 0.0
+        if n_bins == 0:
+            return PreviewRadialFrame(
+                time_s=t_val,
+                r_centers_mm=(),
+                mean_um=(),
+                std_um=(),
+                counts=(),
+            )
+        mean_all = np.frombuffer(
+            base64.b64decode(self.radial_mean_b64), dtype="<f4"
+        ).reshape(n_frames, n_bins)
+        std_all = np.frombuffer(
+            base64.b64decode(self.radial_std_b64), dtype="<f4"
+        ).reshape(n_frames, n_bins)
+        return PreviewRadialFrame(
+            time_s=t_val,
+            r_centers_mm=self.radial_r_mm,
+            mean_um=tuple(float(x) for x in mean_all[f_idx]),
+            std_um=tuple(float(x) for x in std_all[f_idx]),
+            counts=self.radial_counts,
+        )
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PreviewFilmData:
+        """Reconstruct a typed PreviewFilmData instance from its serialized JS dict."""
+        return cls(
+            gn=int(data.get("gn", 56)),
+            times=tuple(float(x) for x in (data.get("times") or ())),
+            angs=tuple(float(x) for x in (data.get("angs") or ())),
+            h_crit_um=float(data.get("h_crit_um", 0.0)),
+            vmax_um=float(data.get("vmax_um", 10.0)),
+            frames_b64=str(data.get("frames_b64", "")),
+            compute_ms=float(data.get("compute_ms", 0.0)),
+            substeps=int(data.get("substeps", 0)),
+            radial_r_mm=tuple(float(x) for x in (data.get("radial_r_mm") or ())),
+            radial_counts=tuple(int(x) for x in (data.get("radial_counts") or ())),
+            radial_mean_b64=str(data.get("radial_mean_b64", "")),
+            radial_std_b64=str(data.get("radial_std_b64", "")),
+            radial_y_max_um=float(data.get("radial_y_max_um", 10.0)),
+            wet_coverage_pct=tuple(float(x) for x in (data.get("wet_coverage_pct") or ())),
+            min_thickness_um=tuple(float(x) for x in (data.get("min_thickness_um") or ())),
+            max_thickness_um=tuple(float(x) for x in (data.get("max_thickness_um") or ())),
+            mean_thickness_um=tuple(float(x) for x in (data.get("mean_thickness_um") or ())),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON-ready dict consumed by the HTML5 Canvas payload."""
@@ -100,49 +171,6 @@ class _PendingPreviewJob:
     preview_grid_resolution: int
 
 
-def _compute_radial_bin_lookup(
-    grid: WaferGrid,
-    interval_mm: float,
-    edge_exclusion_mm: float,
-) -> tuple[NDArray[np.float64], NDArray[np.bool_], NDArray[np.int64], NDArray[np.int64]]:
-    """Precompute radial bin centers, valid wafer mask, bin indices, and bin cell counts."""
-    interval = max(1e-6, float(interval_mm))
-    edge_excl = max(0.0, float(edge_exclusion_mm))
-    valid_radius_m = max(0.0, grid.wafer_radius_m - mm_to_m(edge_excl))
-    valid_radius_mm = m_to_mm(valid_radius_m)
-    n_bins = max(1, int(math.ceil(valid_radius_mm / interval - 1e-9)))
-    r_centers_mm = (np.arange(n_bins, dtype=np.float64) + 0.5) * interval
-    valid_mask = grid.wafer_mask & (grid.r_m <= valid_radius_m + 1e-12)
-    r_valid_mm = grid.r_m[valid_mask] * m_to_mm(1.0)
-    bin_idx = np.clip(np.floor(r_valid_mm / interval).astype(np.int64), 0, n_bins - 1)
-    counts = np.bincount(bin_idx, minlength=n_bins).astype(np.int64)
-    return r_centers_mm, valid_mask, bin_idx, counts
-
-
-def _compute_radial_stats_fast(
-    h_um_2d: NDArray[np.float32],
-    valid_mask: NDArray[np.bool_],
-    bin_idx: NDArray[np.int64],
-    counts: NDArray[np.int64],
-) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
-    """Compute exact per-bin radial mean and std in O(N^2) using np.bincount."""
-    n_bins = len(counts)
-    vals = h_um_2d[valid_mask].astype(np.float64)
-    sum_v = np.bincount(bin_idx, weights=vals, minlength=n_bins)
-    sum_sq = np.bincount(bin_idx, weights=vals * vals, minlength=n_bins)
-
-    means = np.full(n_bins, np.nan, dtype=np.float64)
-    stds = np.full(n_bins, np.nan, dtype=np.float64)
-    nz = counts > 0
-    if np.any(nz):
-        cnt_f = counts[nz].astype(np.float64)
-        m = sum_v[nz] / cnt_f
-        var = np.maximum(0.0, (sum_sq[nz] / cnt_f) - (m * m))
-        means[nz] = m
-        stds[nz] = np.sqrt(var)
-    return means.astype(np.float32), stds.astype(np.float32)
-
-
 def _compute_preview_film_data(
     recipe: Recipe,
     machine: MachineConfig,
@@ -164,19 +192,7 @@ def _compute_preview_film_data(
     grid = build_wafer_grid(resolution=gn, wafer_radius_m=machine_si.wafer.radius_m)
     timeline = build_kinematics_timeline(recipe, machine, sim_config)
     solver = ContinuumFilmSolver(grid=grid, sim_config_si=cfg_si)
-
-    default_fluid_si = FluidProperties.diw().to_si()
-    fluid_cache: dict[tuple[Any, ...], FluidPropertiesSI] = {}
-
-    def get_fluid_si(kin_state: KinematicsState) -> FluidPropertiesSI:
-        if kin_state.fluid is None:
-            return default_fluid_si
-        key = kin_state.fluid.cache_key()
-        cached = fluid_cache.get(key)
-        if cached is None:
-            cached = kin_state.fluid.to_si()
-            fluid_cache[key] = cached
-        return cached
+    fluid_cache = FluidSICache()
 
     total_dur = max(0.0, float(timeline.total_duration_s))
     if total_dur <= 0.0:
@@ -193,10 +209,10 @@ def _compute_preview_film_data(
             t_cur += dt_kf
         film_times.append(total_dur)
 
-    r_centers_mm, rad_valid_mask, rad_bin_idx, rad_counts = _compute_radial_bin_lookup(
+    binner = RadialBinner(
         grid,
-        sim_config.report_interval_mm,
-        sim_config.edge_exclusion_mm,
+        interval_mm=max(1e-6, float(sim_config.report_interval_mm)),
+        edge_exclusion_mm=max(0.0, float(sim_config.edge_exclusion_mm)),
     )
     h_crit_um = float(sim_config.critical_dewetting_thickness_um)
     n_wafer = max(1, grid.n_wafer_cells)
@@ -217,7 +233,9 @@ def _compute_preview_film_data(
         min_um = float(np.min(h_wafer)) if h_wafer.size > 0 else 0.0
         max_um = float(np.max(h_wafer)) if h_wafer.size > 0 else 0.0
         mean_um = float(np.mean(h_wafer)) if h_wafer.size > 0 else 0.0
-        r_mean, r_std = _compute_radial_stats_fast(h_um, rad_valid_mask, rad_bin_idx, rad_counts)
+        r_mean64, r_std64 = binner.mean_and_std(h_um)
+        r_mean = r_mean64.astype(np.float32)
+        r_std = r_std64.astype(np.float32)
 
         film_angles.append(float(timeline.sample(t_val).wafer_angle_rad))
         # Flip vertically so row 0 is +Y (top) matching HTML5 Canvas ImageData coordinates.
@@ -239,28 +257,22 @@ def _compute_preview_film_data(
         t_next = film_times[k]
         dt_seg = t_next - t_prev
         if dt_seg > 1e-12:
-            n_kin = recommended_kinematic_substeps(
+            step_res = step_film_interval(
+                solver,
                 timeline,
+                fluid_cache,
                 t_prev,
                 dt_seg,
-                max_dt_s=0.02,
                 sigma_m=cfg_si.nozzle_impact_radius_m,
+                max_dt_s=0.02,
                 max_dtheta_rad=0.08,
                 max_substeps=512,
+                track_chemistry=False,
+                update_derived=False,
+                cancel_event=cancel_event,
             )
-            sub_dt = dt_seg / float(n_kin)
-            for st in timeline.sample_substeps(t_prev, dt_seg, n_kin):
-                if cancel_event is not None and cancel_event.is_set():
-                    return None
-                solver.step(
-                    dt_s=sub_dt,
-                    omega_rad_s=st.omega_rad_s,
-                    fluid_si=get_fluid_si(st),
-                    flow_rate_m3_s=st.flow_rate_m3_s,
-                    nozzle_pos_wafer_m=st.nozzle_pos_wafer_m,
-                    track_chemistry=False,
-                    update_derived=False,
-                )
+            if step_res is None:
+                return None
         _record_keyframe(t_next)
         if progress_callback is not None and (k % prog_stride == 0 or k == total_segs):
             progress_callback(float(k) / float(total_segs))
@@ -306,8 +318,8 @@ def _compute_preview_film_data(
         frames_b64=frames_b64,
         compute_ms=round(elapsed_ms, 1),
         substeps=solver.substeps_taken,
-        radial_r_mm=tuple(round(float(r), 4) for r in r_centers_mm),
-        radial_counts=tuple(int(c) for c in rad_counts),
+        radial_r_mm=tuple(round(float(r), 4) for r in binner.r_centers_mm),
+        radial_counts=tuple(int(c) for c in binner.counts),
         radial_mean_b64=radial_mean_b64,
         radial_std_b64=radial_std_b64,
         radial_y_max_um=round(radial_y_max_um, 3),
@@ -315,6 +327,30 @@ def _compute_preview_film_data(
         min_thickness_um=tuple(min_ums),
         max_thickness_um=tuple(max_ums),
         mean_thickness_um=tuple(mean_ums),
+    )
+
+
+def compute_live_preview_film_data(
+    recipe: Recipe,
+    machine: MachineConfig,
+    sim_config: SimConfig,
+    *,
+    preview_grid_resolution: int = 56,
+    film_fps: float = 30.0,
+    max_film_frames: int = 450,
+    cancel_event: threading.Event | None = None,
+    progress_callback: Callable[[float], None] | None = None,
+) -> PreviewFilmData | None:
+    """Compute preview film keyframes and return a typed PreviewFilmData (or None if cancelled)."""
+    return _compute_preview_film_data(
+        recipe,
+        machine,
+        sim_config,
+        preview_grid_resolution=preview_grid_resolution,
+        film_fps=film_fps,
+        max_film_frames=max_film_frames,
+        cancel_event=cancel_event,
+        progress_callback=progress_callback,
     )
 
 
@@ -330,7 +366,7 @@ def compute_live_preview_film(
     progress_callback: Callable[[float], None] | None = None,
 ) -> dict[str, Any] | None:
     """Compute preview film keyframes and return a JSON-serializable dict (or None if cancelled)."""
-    data = _compute_preview_film_data(
+    data = compute_live_preview_film_data(
         recipe,
         machine,
         sim_config,
@@ -362,10 +398,17 @@ class LivePreviewFilmManager:
         )
         self._worker.start()
 
-    def get_cached(self, key: str) -> dict[str, Any] | None:
+    def get_cached_data(self, key: str) -> PreviewFilmData | None:
+        """Return the typed cached PreviewFilmData for key if present, else None."""
         with self._lock:
             cached = self._cache.get(key)
-            return cached.to_dict() if cached is not None else None
+            if cached is not None:
+                self._cache.move_to_end(key)
+            return cached
+
+    def get_cached(self, key: str) -> dict[str, Any] | None:
+        cached = self.get_cached_data(key)
+        return cached.to_dict() if cached is not None else None
 
     def submit(
         self,
@@ -475,3 +518,406 @@ class LivePreviewFilmManager:
                 self._active_key = None
                 self._active_progress = 0.0
                 self._active_cancel = None
+
+
+def _chamber_to_wafer(cx: float, cy: float, ang_rad: float) -> tuple[float, float]:
+    cos_a = math.cos(ang_rad)
+    sin_a = math.sin(ang_rad)
+    return (cx * cos_a + cy * sin_a, -cx * sin_a + cy * cos_a)
+
+
+def _substep_segment_wafer_points(
+    cx0: float,
+    cy0: float,
+    a0: float,
+    cx1: float,
+    cy1: float,
+    a1: float,
+    *,
+    max_dtheta_rad: float = 0.08,
+    max_substeps: int = 256,
+) -> list[tuple[float, float]]:
+    d_ang = abs(a1 - a0)
+    sub_steps = max(1, min(max_substeps, math.ceil(d_ang / max_dtheta_rad)))
+    pts: list[tuple[float, float]] = []
+    for k in range(1, sub_steps + 1):
+        u = k / sub_steps
+        cxi = cx0 + (cx1 - cx0) * u
+        cyi = cy0 + (cy1 - cy0) * u
+        ai = a0 + (a1 - a0) * u
+        pts.append(_chamber_to_wafer(cxi, cyi, ai))
+    return pts
+
+
+def substep_wafer_trajectory(
+    f_proc: Sequence[int],
+    f_spray: Sequence[int],
+    f_ang: Sequence[float],
+    f_cx: Sequence[float | None],
+    f_cy: Sequence[float | None],
+    *,
+    max_dtheta_rad: float = 0.08,
+    max_substeps: int = 256,
+) -> tuple[list[float], list[float], list[int]]:
+    """Build angularly sub-stepped wafer-frame trajectory points with break markers."""
+    pat_x: list[float] = []
+    pat_y: list[float] = []
+    pat_break: list[int] = []
+
+    for i in range(len(f_proc)):
+        spr = int(f_spray[i] or 0) == 1
+        cx = f_cx[i]
+        cy = f_cy[i]
+        if not (spr and cx is not None and cy is not None):
+            continue
+        cont = (
+            i > 0
+            and int(f_spray[i - 1] or 0) == 1
+            and int(f_proc[i] or 0) == int(f_proc[i - 1] or 0)
+            and f_cx[i - 1] is not None
+            and f_cy[i - 1] is not None
+        )
+        if cont:
+            pts = _substep_segment_wafer_points(
+                float(f_cx[i - 1]),  # type: ignore[arg-type]
+                float(f_cy[i - 1]),  # type: ignore[arg-type]
+                float(f_ang[i - 1] or 0.0),
+                float(cx),
+                float(cy),
+                float(f_ang[i] or 0.0),
+                max_dtheta_rad=max_dtheta_rad,
+                max_substeps=max_substeps,
+            )
+            for wx, wy in pts:
+                pat_x.append(wx)
+                pat_y.append(wy)
+                pat_break.append(0)
+        else:
+            wx, wy = _chamber_to_wafer(float(cx), float(cy), float(f_ang[i] or 0.0))
+            pat_x.append(wx)
+            pat_y.append(wy)
+            pat_break.append(1)
+
+    return pat_x, pat_y, pat_break
+
+
+def _stamp_disk_numpy(
+    covered: np.ndarray, px: int, py: int, r_px: int, grid_size: int
+) -> None:
+    y0 = max(0, py - r_px)
+    y1 = min(grid_size, py + r_px + 1)
+    x0 = max(0, px - r_px)
+    x1 = min(grid_size, px + r_px + 1)
+    if x0 >= x1 or y0 >= y1:
+        return
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    covered[y0:y1, x0:x1][(xx - px) ** 2 + (yy - py) ** 2 <= r_px * r_px] = 1
+
+
+def compute_nozzle_coverage_series(
+    f_proc: Sequence[int],
+    f_spray: Sequence[int],
+    f_ang: Sequence[float],
+    f_cx: Sequence[float | None],
+    f_cy: Sequence[float | None],
+    *,
+    wafer_radius_mm: float,
+    nozzle_radius_mm: float,
+    grid_size: int = 300,
+) -> list[float]:
+    """Compute cumulative non-overlapping nozzle swept area (%) over the wafer disc."""
+    n = len(f_proc)
+    if n == 0:
+        return []
+    r_mm = float(wafer_radius_mm)
+    if r_mm <= 0.0 or grid_size <= 1:
+        return [0.0] * n
+
+    coords = -r_mm + (np.arange(grid_size, dtype=np.float64) + 0.5) * (2.0 * r_mm / grid_size)
+    xx, yy = np.meshgrid(coords, coords, indexing="xy")
+    wafer_mask = (xx * xx + yy * yy) <= (r_mm * r_mm)
+    wafer_px = int(np.count_nonzero(wafer_mask))
+    if wafer_px <= 0:
+        return [0.0] * n
+
+    covered = np.zeros((grid_size, grid_size), dtype=np.uint8)
+    span_px = float(grid_size - 1)
+    inv_diam = 1.0 / (2.0 * r_mm)
+    r_px = max(1, int(round(max(0.0, float(nozzle_radius_mm)) * inv_diam * span_px)))
+
+    def to_px_wafer(wx: float, wy: float) -> tuple[int, int]:
+        px = int(round((wx + r_mm) * inv_diam * span_px))
+        py = int(round((r_mm - wy) * inv_diam * span_px))
+        return px, py
+
+    cov_series: list[float] = []
+    last_cov = 0.0
+    prev_pt: tuple[int, int] | None = None
+
+    for i in range(n):
+        spr = int(f_spray[i] or 0) == 1
+        cx = f_cx[i]
+        cy = f_cy[i]
+        if spr and cx is not None and cy is not None:
+            cont = (
+                i > 0
+                and int(f_spray[i - 1] or 0) == 1
+                and int(f_proc[i] or 0) == int(f_proc[i - 1] or 0)
+                and f_cx[i - 1] is not None
+                and f_cy[i - 1] is not None
+            )
+            if cont:
+                a0 = float(f_ang[i - 1] or 0.0)
+                a1 = float(f_ang[i] or 0.0)
+                cx0 = float(f_cx[i - 1])  # type: ignore[arg-type]
+                cy0 = float(f_cy[i - 1])  # type: ignore[arg-type]
+                cx1 = float(cx)
+                cy1 = float(cy)
+                if prev_pt is None:
+                    wx0, wy0 = _chamber_to_wafer(cx0, cy0, a0)
+                    prev_pt = to_px_wafer(wx0, wy0)
+                    _stamp_disk_numpy(covered, prev_pt[0], prev_pt[1], r_px, grid_size)
+                for wx, wy in _substep_segment_wafer_points(cx0, cy0, a0, cx1, cy1, a1):
+                    cur_pt = to_px_wafer(wx, wy)
+                    seg_steps = max(
+                        1,
+                        int(math.ceil(math.hypot(cur_pt[0] - prev_pt[0], cur_pt[1] - prev_pt[1]) / max(1.0, r_px * 0.5))),
+                    )
+                    for s_idx in range(1, seg_steps + 1):
+                        su = s_idx / seg_steps
+                        ix = int(round(prev_pt[0] + (cur_pt[0] - prev_pt[0]) * su))
+                        iy = int(round(prev_pt[1] + (cur_pt[1] - prev_pt[1]) * su))
+                        _stamp_disk_numpy(covered, ix, iy, r_px, grid_size)
+                    prev_pt = cur_pt
+            else:
+                wx0, wy0 = _chamber_to_wafer(float(cx), float(cy), float(f_ang[i] or 0.0))
+                cur_pt = to_px_wafer(wx0, wy0)
+                _stamp_disk_numpy(covered, cur_pt[0], cur_pt[1], r_px, grid_size)
+                prev_pt = cur_pt
+
+            covered_px = int(np.count_nonzero((covered > 0) & wafer_mask))
+            last_cov = max(last_cov, min(100.0, max(0.0, 100.0 * covered_px / float(wafer_px))))
+        else:
+            prev_pt = None
+        cov_series.append(round(last_cov, 2))
+
+    return cov_series
+
+
+@dataclass(frozen=True)
+class LivePreviewBundle:
+    """Typed headless domain bundle for live recipe simulation, UI canvas, and MP4/PNG export."""
+
+    recipe_name: str
+    spin_dir: str
+    total_duration_s: float
+    wafer: dict[str, float]
+    arms: tuple[dict[str, Any], ...]
+    frames: dict[str, list[Any]]
+    film: PreviewFilmData | None = None
+
+    def with_film(self, film: PreviewFilmData | None) -> LivePreviewBundle:
+        """Return a shallow copy with an attached PreviewFilmData instance."""
+        return replace(self, film=film)
+
+    def to_js_dict(self) -> dict[str, Any]:
+        """Serialize to the JSON-ready dict expected by the HTML5 Canvas JS adapter."""
+        return {
+            "recipe_name": self.recipe_name,
+            "spin_dir": self.spin_dir,
+            "total_duration_s": self.total_duration_s,
+            "wafer": dict(self.wafer),
+            "arms": list(self.arms),
+            "frames": self.frames,
+            "film": self.film.to_dict() if self.film is not None else None,
+        }
+
+
+def build_live_preview_bundle(
+    recipe: Recipe,
+    machine: MachineConfig,
+    sim_config: SimConfig,
+    *,
+    fps: float = 30.0,
+    max_frames: int = 1800,
+    include_film: bool = True,
+    film_data: PreviewFilmData | dict[str, Any] | None = None,
+    preview_grid_resolution: int = 56,
+) -> LivePreviewBundle:
+    """Sample analytical kinematics timeline and optional film data into a LivePreviewBundle."""
+    timeline = build_kinematics_timeline(recipe, machine, sim_config)
+    total_dur = max(0.0, float(timeline.total_duration_s))
+
+    running_intervals: dict[int, tuple[float, float, float]] = {}
+    for iv in timeline.intervals:
+        if iv.state == ArmState.RUNNING_PROCESS:
+            running_intervals[iv.process_index] = (iv.t_start_s, iv.t_end_s, iv.duration_s)
+
+    if total_dur <= 0.0:
+        times = [0.0]
+    else:
+        dt = max(1.0 / max(1.0, float(fps)), total_dur / max(1, max_frames))
+        times = []
+        t_cur = 0.0
+        while t_cur < total_dur - 1e-9:
+            times.append(t_cur)
+            t_cur += dt
+        times.append(total_dur)
+
+    f_t: list[float] = []
+    f_proc: list[int] = []
+    f_state: list[str] = []
+    f_step: list[str] = []
+    f_pt: list[float] = []
+    f_pd: list[float] = []
+    f_rpm: list[float] = []
+    f_ang: list[float] = []
+    f_arm: list[int] = []
+    f_spray: list[int] = []
+    f_flow: list[float] = []
+    f_evap: list[float] = []
+    f_visc: list[float] = []
+    f_dens: list[float] = []
+    f_cx: list[float | None] = []
+    f_cy: list[float | None] = []
+    f_wx: list[float | None] = []
+    f_wy: list[float | None] = []
+
+    for t in times:
+        st = timeline.sample(t)
+        proc_dur = (
+            float(recipe.processes[st.process_index].total_duration_s)
+            if 0 <= st.process_index < len(recipe.processes)
+            else 0.0
+        )
+        if st.state == ArmState.RUNNING_PROCESS and st.process_index in running_intervals:
+            t0, _, _ = running_intervals[st.process_index]
+            proc_elapsed = max(0.0, min(proc_dur, t - t0))
+        else:
+            proc_elapsed = 0.0
+
+        f_t.append(round(float(t), 3))
+        f_proc.append(st.process_index + 1)
+        f_state.append(st.state.value)
+        f_step.append(st.step_label or "")
+        f_pt.append(round(float(proc_elapsed), 3))
+        f_pd.append(round(float(proc_dur), 3))
+        f_rpm.append(round(float(st.rpm), 2))
+        f_ang.append(round(float(st.wafer_angle_rad), 4))
+        f_arm.append(st.active_arm_id)
+        f_spray.append(1 if st.is_spraying else 0)
+        f_flow.append(round(float(st.flow_rate_ml_min), 1))
+        f_evap.append(
+            round(float(st.fluid.evaporation_rate_um_s), 3) if st.fluid is not None else 0.0
+        )
+        f_visc.append(
+            round(float(st.fluid.viscosity_mpa_s), 3) if st.fluid is not None else 1.0
+        )
+        f_dens.append(
+            round(float(st.fluid.density_kg_m3), 1) if st.fluid is not None else 998.0
+        )
+
+        if st.nozzle_pos_chamber_mm is not None:
+            f_cx.append(round(float(st.nozzle_pos_chamber_mm[0]), 2))
+            f_cy.append(round(float(st.nozzle_pos_chamber_mm[1]), 2))
+        else:
+            f_cx.append(None)
+            f_cy.append(None)
+
+        if st.nozzle_pos_wafer_mm is not None:
+            f_wx.append(round(float(st.nozzle_pos_wafer_mm[0]), 2))
+            f_wy.append(round(float(st.nozzle_pos_wafer_mm[1]), 2))
+        else:
+            f_wx.append(None)
+            f_wy.append(None)
+
+    f_cov = compute_nozzle_coverage_series(
+        f_proc,
+        f_spray,
+        f_ang,
+        f_cx,
+        f_cy,
+        wafer_radius_mm=float(machine.wafer.radius_mm),
+        nozzle_radius_mm=float(sim_config.nozzle_impact_radius_mm),
+    )
+
+    resolved_film: PreviewFilmData | None
+    if isinstance(film_data, PreviewFilmData):
+        resolved_film = film_data
+    elif isinstance(film_data, dict):
+        resolved_film = PreviewFilmData.from_dict(film_data)
+    elif include_film:
+        resolved_film = compute_live_preview_film_data(
+            recipe,
+            machine,
+            sim_config,
+            preview_grid_resolution=preview_grid_resolution,
+        )
+    else:
+        resolved_film = None
+
+    return LivePreviewBundle(
+        recipe_name=recipe.name,
+        spin_dir=recipe.spin_dir,
+        total_duration_s=round(total_dur, 4),
+        wafer={
+            "radius_mm": float(machine.wafer.radius_mm),
+            "notch_depth_mm": float(machine.wafer.notch_depth_mm),
+            "notch_half_width_mm": float(machine.wafer.notch_half_width_mm),
+            "nozzle_impact_radius_mm": float(sim_config.nozzle_impact_radius_mm),
+        },
+        arms=tuple(
+            {
+                "arm_id": arm.arm_id,
+                "pivot_mm": [round(float(arm.pivot_mm[0]), 2), round(float(arm.pivot_mm[1]), 2)],
+                "home_mm": [round(float(arm.home_mm[0]), 2), round(float(arm.home_mm[1]), 2)],
+            }
+            for _, arm in sorted(machine.arms.items())
+        ),
+        frames={
+            "t": f_t,
+            "proc": f_proc,
+            "state": f_state,
+            "step": f_step,
+            "pt": f_pt,
+            "pd": f_pd,
+            "rpm": f_rpm,
+            "ang": f_ang,
+            "arm": f_arm,
+            "spray": f_spray,
+            "flow": f_flow,
+            "evap": f_evap,
+            "visc": f_visc,
+            "dens": f_dens,
+            "cx": f_cx,
+            "cy": f_cy,
+            "wx": f_wx,
+            "wy": f_wy,
+            "cov": f_cov,
+        },
+        film=resolved_film,
+    )
+
+
+def build_live_preview_payload(
+    recipe: Recipe,
+    machine: MachineConfig,
+    sim_config: SimConfig,
+    *,
+    fps: float = 30.0,
+    max_frames: int = 1800,
+    include_film: bool = True,
+    film_data: PreviewFilmData | dict[str, Any] | None = None,
+    preview_grid_resolution: int = 56,
+) -> dict[str, Any]:
+    """Sample analytical kinematics timeline into a compact JSON-serializable payload."""
+    return build_live_preview_bundle(
+        recipe,
+        machine,
+        sim_config,
+        fps=fps,
+        max_frames=max_frames,
+        include_film=include_film,
+        film_data=film_data,
+        preview_grid_resolution=preview_grid_resolution,
+    ).to_js_dict()

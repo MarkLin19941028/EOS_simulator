@@ -449,12 +449,39 @@ def save_legacy_recipe_txt(
     return path
 
 
-def load_recipe_json(filepath: str | Path) -> LoadedRecipeBundle:
-    """Load a v2 JSON recipe bundle back into Recipe, MachineConfig, and SimConfig."""
-    path = Path(filepath)
-    payload = json.loads(path.read_text(encoding="utf-8"))
+def parse_recipe_json_text(text: str) -> LoadedRecipeBundle:
+    """Parse a v2 JSON recipe string into Recipe, MachineConfig, and SimConfig."""
+    payload = json.loads(text)
     return LoadedRecipeBundle(
         recipe=Recipe.from_dict(payload["recipe"]),
         machine_config=MachineConfig.from_dict(payload.get("machine_config", {})),
         sim_config=SimConfig.from_dict(payload.get("sim_config", {})),
+    )
+
+
+def load_recipe_json(filepath: str | Path) -> LoadedRecipeBundle:
+    """Load a v2 JSON recipe bundle back into Recipe, MachineConfig, and SimConfig."""
+    path = Path(filepath)
+    return parse_recipe_json_text(path.read_text(encoding="utf-8-sig"))
+
+
+def load_recipe_bundle(filepath: str | Path) -> LoadedRecipeBundle:
+    """Load a v2 JSON or legacy v1 .txt/.csv recipe bundle from disk."""
+    path = Path(filepath)
+    if path.suffix.lower() == ".json":
+        return load_recipe_json(path)
+    return load_legacy_recipe(path)
+
+
+def parse_recipe_bytes(filename: str, raw_bytes: bytes) -> LoadedRecipeBundle:
+    """Parse in-memory uploaded v2 JSON or legacy .txt/.csv recipe bytes."""
+    raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
+    if filename.lower().endswith(".json"):
+        return parse_recipe_json_text(raw_text)
+    fmt_fallback: Literal["txt", "csv"] = "csv" if filename.lower().endswith(".csv") else "txt"
+    return parse_legacy_recipe_text(
+        raw_text,
+        format_hint="auto",
+        name=Path(filename).stem,
+        fallback_fmt=fmt_fallback,
     )

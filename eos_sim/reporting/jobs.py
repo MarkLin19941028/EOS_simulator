@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ProcessPoolExecutor
-from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 import json
@@ -14,18 +13,9 @@ import time
 import uuid
 
 from eos_sim.core.config import SimConfig
-from eos_sim.core.kinematics import build_kinematics_timeline
 from eos_sim.core.models import MachineConfig, Recipe
-from eos_sim.physics.charging import ChargingModule
-from eos_sim.physics.etching import EtchingModule
-from eos_sim.physics.pre import PREModule
-from eos_sim.physics.runner import CoupledPhysicsModule, FilmKeyframe, SimulationResult, run_simulation
-from eos_sim.reporting.video_stream import (
-    StreamingChargingVideoWriter,
-    StreamingEtchingVideoWriter,
-    StreamingFilmVideoWriter,
-    StreamingPREVideoWriter,
-)
+from eos_sim.physics.runner import SimulationResult
+from eos_sim.reporting.execution import SimulationRunSpec, VideoOutputSpec, execute_simulation
 
 
 class JobStatus(str, Enum):
@@ -71,141 +61,6 @@ class _JobEntry:
     error: str | None = None
     result: SimulationResult | None = None
     progress: float = 0.0
-
-
-def _run_simulation_worker(
-    recipe: Recipe,
-    machine_config: MachineConfig,
-    sim_config: SimConfig,
-    *,
-    dt_macro_s: float | None = None,
-    initial_film_thickness_um: float = 0.0,
-    initial_freshness: float = 0.0,
-    output_video_path: str | None = None,
-    video_frame_size: tuple[int, int] = (720, 720),
-    video_vmax_um: float = 100.0,
-    record_keyframes: bool = True,
-    track_chemistry: bool = True,
-    progress_file_path: str | None = None,
-    enable_etching: bool = False,
-    output_etching_video_path: str | None = None,
-    etching_video_vmax: float | None = None,
-    enable_pre: bool = False,
-    output_pre_video_path: str | None = None,
-    pre_video_vmax: float | None = None,
-    enable_charging: bool = False,
-    output_charging_video_path: str | None = None,
-    charging_video_vmax_v: float | None = None,
-) -> SimulationResult:
-    """Top-level picklable worker executed inside ProcessPoolExecutor."""
-    total_duration_s = max(
-        1.0e-6, build_kinematics_timeline(recipe, machine_config, sim_config).total_duration_s
-    )
-    prog_path = Path(progress_file_path) if progress_file_path is not None else None
-    last_prog_write = 0.0
-
-    with ExitStack() as stack:
-        film_writer: StreamingFilmVideoWriter | None = None
-        if output_video_path is not None:
-            film_writer = stack.enter_context(
-                StreamingFilmVideoWriter(
-                    output_video_path,
-                    fps=sim_config.output_fps,
-                    frame_size=video_frame_size,
-                    wafer_radius_mm=machine_config.wafer.radius_mm,
-                    vmax_um=video_vmax_um,
-                )
-            )
-
-        etch_writer: StreamingEtchingVideoWriter | None = None
-        if output_etching_video_path is not None:
-            etch_writer = stack.enter_context(
-                StreamingEtchingVideoWriter(
-                    output_etching_video_path,
-                    fps=sim_config.output_fps,
-                    frame_size=video_frame_size,
-                    wafer_radius_mm=machine_config.wafer.radius_mm,
-                    vmax_etch=etching_video_vmax,
-                )
-            )
-
-        pre_writer: StreamingPREVideoWriter | None = None
-        if output_pre_video_path is not None:
-            pre_writer = stack.enter_context(
-                StreamingPREVideoWriter(
-                    output_pre_video_path,
-                    fps=sim_config.output_fps,
-                    frame_size=video_frame_size,
-                    wafer_radius_mm=machine_config.wafer.radius_mm,
-                    vmax_dose=pre_video_vmax,
-                )
-            )
-
-        charging_writer: StreamingChargingVideoWriter | None = None
-        if output_charging_video_path is not None:
-            charging_writer = stack.enter_context(
-                StreamingChargingVideoWriter(
-                    output_charging_video_path,
-                    fps=sim_config.output_fps,
-                    frame_size=video_frame_size,
-                    wafer_radius_mm=machine_config.wafer.radius_mm,
-                    vmax_abs_v=charging_video_vmax_v,
-                )
-            )
-
-        modules: list[CoupledPhysicsModule] = []
-        if enable_etching or etch_writer is not None:
-            modules.append(
-                EtchingModule(
-                    record_keyframes=record_keyframes,
-                    frame_callback=etch_writer.on_frame if etch_writer is not None else None,
-                    frame_callback_fps=sim_config.output_fps,
-                )
-            )
-        if enable_pre or pre_writer is not None:
-            modules.append(
-                PREModule(
-                    record_keyframes=record_keyframes,
-                    frame_callback=pre_writer.on_frame if pre_writer is not None else None,
-                    frame_callback_fps=sim_config.output_fps,
-                )
-            )
-        if enable_charging or charging_writer is not None:
-            modules.append(
-                ChargingModule(
-                    record_keyframes=record_keyframes,
-                    frame_callback=charging_writer.on_frame if charging_writer is not None else None,
-                    frame_callback_fps=sim_config.output_fps,
-                )
-            )
-
-        def _on_frame(kf: FilmKeyframe) -> None:
-            nonlocal last_prog_write
-            if film_writer is not None:
-                film_writer.on_frame(kf)
-            if prog_path is not None:
-                now = time.monotonic()
-                if now - last_prog_write >= 0.2 or kf.time_s >= total_duration_s - 1.0e-9:
-                    frac = max(0.0, min(1.0, kf.time_s / total_duration_s))
-                    prog_path.write_text(json.dumps({"progress": frac}), encoding="utf-8")
-                    last_prog_write = now
-
-        need_callback = (film_writer is not None) or (prog_path is not None)
-        effective_track_chemistry = bool(
-            track_chemistry or enable_etching or output_etching_video_path is not None
-        )
-        return run_simulation(
-            recipe,
-            machine_config,
-            sim_config,
-            modules=modules or None,
-            dt_macro_s=dt_macro_s,
-            initial_film_thickness_um=initial_film_thickness_um,
-            initial_freshness=initial_freshness,
-            frame_callback=_on_frame if need_callback else None,
-            record_keyframes=record_keyframes,
-            track_chemistry=effective_track_chemistry,
-        )
 
 
 class BackgroundJobManager:
@@ -269,35 +124,44 @@ class BackgroundJobManager:
         job_id = uuid.uuid4().hex[:12]
         progress_path = self._progress_dir / f"{job_id}.json"
 
-        future = self._executor.submit(
-            _run_simulation_worker,
-            recipe,
-            machine,
-            cfg,
+        enabled_modules = tuple(
+            name
+            for name, flag in (
+                ("etching", enable_etching),
+                ("pre", enable_pre),
+                ("charging", enable_charging),
+            )
+            if flag
+        )
+        run_spec = SimulationRunSpec(
+            recipe=recipe,
+            machine_config=machine,
+            sim_config=cfg,
+            enabled_modules=enabled_modules,
+            video=VideoOutputSpec(
+                film_path=str(vid_path) if vid_path is not None else None,
+                film_vmax_um=video_vmax_um,
+                etching_path=str(etch_vid_path) if etch_vid_path is not None else None,
+                etching_vmax=etching_video_vmax,
+                pre_path=str(pre_vid_path) if pre_vid_path is not None else None,
+                pre_vmax=pre_video_vmax,
+                charging_path=str(chg_vid_path) if chg_vid_path is not None else None,
+                charging_vmax_v=charging_video_vmax_v,
+                frame_size=video_frame_size,
+            ),
             dt_macro_s=dt_macro_s,
             initial_film_thickness_um=initial_film_thickness_um,
             initial_freshness=initial_freshness,
-            output_video_path=str(vid_path) if vid_path is not None else None,
-            video_frame_size=video_frame_size,
-            video_vmax_um=video_vmax_um,
             record_keyframes=record_keyframes,
             track_chemistry=track_chemistry,
             progress_file_path=str(progress_path),
-            enable_etching=enable_etching,
-            output_etching_video_path=str(etch_vid_path) if etch_vid_path is not None else None,
-            etching_video_vmax=etching_video_vmax,
-            enable_pre=enable_pre,
-            output_pre_video_path=str(pre_vid_path) if pre_vid_path is not None else None,
-            pre_video_vmax=pre_video_vmax,
-            enable_charging=enable_charging,
-            output_charging_video_path=str(chg_vid_path) if chg_vid_path is not None else None,
-            charging_video_vmax_v=charging_video_vmax_v,
         )
+        future = self._executor.submit(execute_simulation, run_spec)
 
         entry = _JobEntry(
             job_id=job_id,
             recipe_name=recipe.name,
-            submitted_at=time.time(),
+            submitted_at=time.monotonic(),
             future=future,
             video_path=vid_path,
             etching_video_path=etch_vid_path,
@@ -325,7 +189,7 @@ class BackgroundJobManager:
             return
         if entry.future.cancelled():
             entry.status = JobStatus.CANCELLED
-            entry.finished_at = time.time()
+            entry.finished_at = time.monotonic()
             return
         if entry.future.done():
             exc = entry.future.exception()
@@ -336,7 +200,7 @@ class BackgroundJobManager:
                 entry.result = entry.future.result()
                 entry.status = JobStatus.COMPLETED
                 entry.progress = 1.0
-            entry.finished_at = time.time()
+            entry.finished_at = time.monotonic()
             return
         if entry.future.running():
             entry.status = JobStatus.RUNNING

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
-from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -11,21 +10,19 @@ import re
 import threading
 import time
 from typing import Any, Callable, Literal, Sequence
-import uuid
 
 from eos_sim.core.config import SimConfig
+from eos_sim.core.jobs import JobLauncher, ThreadJobRecord, ThreadJobStore
 from eos_sim.core.models import MachineConfig, Recipe
-from eos_sim.core.recipe_io import load_legacy_recipe, load_recipe_json
-from eos_sim.physics.charging import ChargingModule
-from eos_sim.physics.etching import EtchingModule
-from eos_sim.physics.pre import PREModule
-from eos_sim.physics.runner import CoupledPhysicsModule, SimulationResult, run_simulation
+from eos_sim.core.recipe_io import load_recipe_bundle
+from eos_sim.physics.runner import SimulationResult
 from eos_sim.reporting.comparison import (
     PORComparisonReport,
     available_metrics_for_results,
     compare_simulation_results,
     validate_grid_alignment,
 )
+from eos_sim.reporting.execution import SimulationRunSpec, VideoOutputSpec, execute_simulation
 from eos_sim.reporting.export import (
     export_charging_radial_csv,
     export_comparison_radial_csv,
@@ -41,12 +38,6 @@ from eos_sim.reporting.export import (
     render_film_summary_png,
     render_moving_pattern_png,
     render_pre_summary_png,
-)
-from eos_sim.reporting.video_stream import (
-    StreamingChargingVideoWriter,
-    StreamingEtchingVideoWriter,
-    StreamingFilmVideoWriter,
-    StreamingPREVideoWriter,
 )
 
 BatchRecipeStatus = Literal["PENDING", "RUNNING", "COMPLETED", "FAILED", "CANCELLED"]
@@ -158,18 +149,11 @@ class BatchJobSnapshot:
 
 
 @dataclass
-class _BatchJobEntry:
-    job_id: str
+class _BatchJobMeta:
     total_recipes: int
-    submitted_at: float
-    cancel_event: threading.Event
     recipe_statuses: dict[str, BatchRecipeStatus]
-    status: BatchJobStatus = BatchJobStatus.PENDING
     completed_recipes: int = 0
     current_recipe: str | None = None
-    error: str | None = None
-    finished_at: float | None = None
-    report: BatchExportReport | None = None
 
 
 def sanitize_output_name(name: str) -> str:
@@ -182,11 +166,7 @@ def load_recipe_bundle_from_path(
     filepath: str | Path,
 ) -> tuple[Recipe, MachineConfig, SimConfig]:
     """Load a v2 JSON or legacy v1 .txt/.csv recipe bundle from disk."""
-    path = Path(filepath)
-    if path.suffix.lower() == ".json":
-        bundle = load_recipe_json(path)
-    else:
-        bundle = load_legacy_recipe(path)
+    bundle = load_recipe_bundle(filepath)
     return bundle.recipe, bundle.machine_config, bundle.sim_config
 
 
@@ -205,62 +185,48 @@ def simulate_and_export_recipe(
         else sim_config
     )
     output_files: dict[str, Path] = {}
-
-    with ExitStack() as stack:
-        film_writer: StreamingFilmVideoWriter | None = None
-        if options.include_video and options.include_film:
-            film_mp4 = recipe_output_dir / "film.mp4"
-            film_writer = stack.enter_context(
-                StreamingFilmVideoWriter(
-                    film_mp4,
-                    fps=effective_cfg.output_fps,
-                    frame_size=options.video_frame_size,
-                    wafer_radius_mm=machine_config.wafer.radius_mm,
-                    vmax_um=options.video_vmax_um,
-                )
-            )
-            output_files["film_mp4"] = film_mp4
-
-        modules: list[CoupledPhysicsModule] = []
-        module_specs: tuple[tuple[bool, str, Any, Any], ...] = (
-            (options.include_etching, "etching", StreamingEtchingVideoWriter, EtchingModule),
-            (options.include_pre, "pre", StreamingPREVideoWriter, PREModule),
-            (options.include_charging, "charging", StreamingChargingVideoWriter, ChargingModule),
+    enabled_modules = tuple(
+        mod_key
+        for enabled, mod_key in (
+            (options.include_etching, "etching"),
+            (options.include_pre, "pre"),
+            (options.include_charging, "charging"),
         )
-        for enabled, mod_key, writer_cls, mod_cls in module_specs:
-            if not enabled:
-                continue
-            writer = None
-            if options.include_video:
-                mp4_path = recipe_output_dir / f"{mod_key}.mp4"
-                writer = stack.enter_context(
-                    writer_cls(
-                        mp4_path,
-                        fps=effective_cfg.output_fps,
-                        frame_size=options.video_frame_size,
-                        wafer_radius_mm=machine_config.wafer.radius_mm,
-                    )
-                )
-                output_files[f"{mod_key}_mp4"] = mp4_path
-            modules.append(
-                mod_cls(
-                    record_keyframes=False,
-                    frame_callback=writer.on_frame if writer is not None else None,
-                    frame_callback_fps=effective_cfg.output_fps,
-                )
-            )
+        if enabled
+    )
 
-        sim_result = run_simulation(
-            recipe,
-            machine_config,
-            effective_cfg,
-            modules=modules or None,
+    film_mp4: Path | None = None
+    if options.include_video and options.include_film:
+        film_mp4 = recipe_output_dir / "film.mp4"
+        output_files["film_mp4"] = film_mp4
+
+    coupled_mp4s: dict[str, Path] = {}
+    if options.include_video:
+        for mod_key in enabled_modules:
+            mp4_path = recipe_output_dir / f"{mod_key}.mp4"
+            coupled_mp4s[mod_key] = mp4_path
+            output_files[f"{mod_key}_mp4"] = mp4_path
+
+    sim_result = execute_simulation(
+        SimulationRunSpec(
+            recipe=recipe,
+            machine_config=machine_config,
+            sim_config=effective_cfg,
+            enabled_modules=enabled_modules,
+            video=VideoOutputSpec(
+                film_path=film_mp4,
+                film_vmax_um=options.video_vmax_um,
+                etching_path=coupled_mp4s.get("etching"),
+                pre_path=coupled_mp4s.get("pre"),
+                charging_path=coupled_mp4s.get("charging"),
+                frame_size=options.video_frame_size,
+            ),
             dt_macro_s=options.dt_macro_s,
             initial_film_thickness_um=options.initial_film_thickness_um,
             initial_freshness=options.initial_freshness,
-            frame_callback=film_writer.on_frame if film_writer is not None else None,
             record_keyframes=False,
         )
+    )
 
     if options.include_film:
         output_files["film_radial_csv"] = export_radial_profile_csv(
@@ -612,9 +578,10 @@ def run_batch_export(
 class BatchJobManager:
     """Thread-backed async batch job manager allowing run_batch_export to spawn ProcessPool."""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._jobs: dict[str, _BatchJobEntry] = {}
+    def __init__(self, *, launcher: JobLauncher | None = None) -> None:
+        self._store: ThreadJobStore[_BatchJobMeta, BatchExportReport] = ThreadJobStore(
+            launcher=launcher
+        )
 
     def submit_batch(
         self,
@@ -627,95 +594,75 @@ class BatchJobManager:
     ) -> str:
         """Launch run_batch_export asynchronously and return a job_id."""
         normalized = _normalize_batch_inputs(recipes)
-        job_id = uuid.uuid4().hex[:12]
-        cancel_event = threading.Event()
         statuses: dict[str, BatchRecipeStatus] = {
             item.name: "PENDING" for item, _ in normalized
         }
-        entry = _BatchJobEntry(
-            job_id=job_id,
+        meta = _BatchJobMeta(
             total_recipes=len(normalized),
-            submitted_at=time.monotonic(),
-            cancel_event=cancel_event,
             recipe_statuses=statuses,
-            status=BatchJobStatus.RUNNING,
         )
-        with self._lock:
-            self._jobs[job_id] = entry
-
         items_only = [item for item, _ in normalized]
 
-        def _on_outcome(done: int, total: int, outcome: BatchRecipeOutcome) -> None:
-            with self._lock:
-                entry.completed_recipes = done
-                entry.total_recipes = total
-                entry.current_recipe = outcome.recipe_name
-                entry.recipe_statuses[outcome.recipe_name] = outcome.status
+        def _run(
+            record: ThreadJobRecord[_BatchJobMeta, BatchExportReport],
+            lock: threading.Lock,
+        ) -> tuple[BatchExportReport, bool]:
+            def _on_outcome(done: int, total: int, outcome: BatchRecipeOutcome) -> None:
+                with lock:
+                    record.meta.completed_recipes = done
+                    record.meta.total_recipes = total
+                    record.meta.current_recipe = outcome.recipe_name
+                    record.meta.recipe_statuses[outcome.recipe_name] = outcome.status
 
-        def _worker() -> None:
-            try:
-                report = run_batch_export(
-                    items_only,
-                    output_dir,
-                    machine_config=machine_config,
-                    sim_config=sim_config,
-                    options=options,
-                    cancel_event=cancel_event,
-                    outcome_callback=_on_outcome,
-                )
-                with self._lock:
-                    entry.report = report
-                    entry.completed_recipes = report.succeeded_count + report.failed_count
-                    for outcome in report.outcomes:
-                        entry.recipe_statuses[outcome.recipe_name] = outcome.status
-                    entry.status = (
-                        BatchJobStatus.CANCELLED
-                        if report.cancelled
-                        else BatchJobStatus.COMPLETED
-                    )
-                    entry.finished_at = time.monotonic()
-            except Exception as exc:
-                with self._lock:
-                    entry.error = f"{type(exc).__name__}: {exc}"
-                    entry.status = BatchJobStatus.FAILED
-                    entry.finished_at = time.monotonic()
+            report = run_batch_export(
+                items_only,
+                output_dir,
+                machine_config=machine_config,
+                sim_config=sim_config,
+                options=options,
+                cancel_event=record.cancel_event,
+                outcome_callback=_on_outcome,
+            )
+            with lock:
+                record.meta.completed_recipes = report.succeeded_count + report.failed_count
+                for outcome in report.outcomes:
+                    record.meta.recipe_statuses[outcome.recipe_name] = outcome.status
+            return report, report.cancelled
 
-        threading.Thread(target=_worker, daemon=True, name=f"batch-{job_id}").start()
-        return job_id
+        return self._store.submit(meta, _run, name_prefix="batch")
 
     def cancel(self, job_id: str) -> bool:
         """Signal cancellation for an active batch export job."""
-        with self._lock:
-            entry = self._jobs.get(job_id)
-            if entry is None:
-                return False
-            entry.cancel_event.set()
-            return True
+        return self._store.cancel(job_id)
 
     def get_snapshot(self, job_id: str) -> BatchJobSnapshot:
         """Return an immutable status snapshot safe for Streamlit polling."""
-        with self._lock:
-            entry = self._jobs.get(job_id)
-            if entry is None:
-                raise KeyError(f"Unknown batch job_id: {job_id!r}")
-            return BatchJobSnapshot(
-                job_id=entry.job_id,
-                status=entry.status,
-                completed_recipes=entry.completed_recipes,
-                total_recipes=entry.total_recipes,
-                current_recipe=entry.current_recipe,
-                recipe_statuses=dict(entry.recipe_statuses),
-                error=entry.error,
-                submitted_at=entry.submitted_at,
-                finished_at=entry.finished_at,
-            )
+        return self._store.read_record(
+            job_id,
+            "batch",
+            lambda rec: BatchJobSnapshot(
+                job_id=rec.job_id,
+                status=BatchJobStatus(rec.status.value),
+                completed_recipes=rec.meta.completed_recipes,
+                total_recipes=rec.meta.total_recipes,
+                current_recipe=rec.meta.current_recipe,
+                recipe_statuses=dict(rec.meta.recipe_statuses),
+                error=rec.error,
+                submitted_at=rec.submitted_at,
+                finished_at=rec.finished_at,
+            ),
+        )
 
     def get_report(self, job_id: str) -> BatchExportReport:
         """Return the BatchExportReport once finished or cancelled."""
-        with self._lock:
-            entry = self._jobs.get(job_id)
-            if entry is None:
-                raise KeyError(f"Unknown batch job_id: {job_id!r}")
-            if entry.report is None:
-                raise RuntimeError(f"Batch job {job_id!r} has no report (status={entry.status})")
-            return entry.report
+
+        def _read(
+            rec: ThreadJobRecord[_BatchJobMeta, BatchExportReport],
+        ) -> BatchExportReport:
+            if rec.result is None:
+                raise RuntimeError(
+                    f"Batch job {job_id!r} has no report (status={BatchJobStatus(rec.status.value)})"
+                )
+            return rec.result
+
+        return self._store.read_record(job_id, "batch", _read)

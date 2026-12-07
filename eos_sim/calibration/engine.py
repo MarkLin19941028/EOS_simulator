@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import dataclass, replace
 import math
+import threading
 from typing import Callable, Sequence
 
 import numpy as np
@@ -28,11 +29,9 @@ from eos_sim.calibration.models import (
 from eos_sim.core.config import PARAMETER_REGISTRY, SimConfig
 from eos_sim.core.models import MachineConfig, Recipe
 from eos_sim.core.units import m_to_mm
-from eos_sim.physics.charging import ChargingModule
-from eos_sim.physics.etching import EtchingModule
-from eos_sim.physics.pre import PREModule, PREResult
-from eos_sim.physics.radial import RadialProfile
-from eos_sim.physics.runner import CoupledPhysicsModule, run_simulation
+from eos_sim.physics.pre import PREResult
+from eos_sim.physics.radial import RadialProfile, bin_radial_samples
+from eos_sim.physics.runner import build_coupled_module, run_simulation
 
 CORE_PARAMETERS_BY_TARGET: dict[CalibrationTarget, tuple[str, ...]] = {
     "etching": (
@@ -193,46 +192,18 @@ def compute_pre_radial_pct_profile(
     edge_exclusion_mm: float = 0.0,
 ) -> RadialProfile:
     """Bin particle removal states radially into a PRE% (0..100%) RadialProfile."""
-    valid_radius_mm = max(0.0, float(wafer_radius_mm) - float(edge_exclusion_mm))
-    n_bins = max(1, int(math.ceil(valid_radius_mm / float(interval_mm) - 1e-9)))
-    r_centers_mm = (np.arange(n_bins, dtype=np.float64) + 0.5) * float(interval_mm)
-    means = np.full(n_bins, np.nan, dtype=np.float64)
-    stds = np.zeros(n_bins, dtype=np.float64)
-    mins = np.full(n_bins, np.nan, dtype=np.float64)
-    maxs = np.full(n_bins, np.nan, dtype=np.float64)
-    counts = np.zeros(n_bins, dtype=np.int64)
-
     r_mm = (
         pre_result.initial_defect_r_mm
         if pre_result.initial_defect_r_mm.size == pre_result.final_defect_state.size
         else np.hypot(pre_result.final_defect_x_mm, pre_result.final_defect_y_mm)
     )
     removed = (pre_result.final_defect_state >= 2).astype(np.float64) * 100.0
-    in_valid = r_mm <= valid_radius_mm + 1.0e-9
-    if np.any(in_valid):
-        r_valid = r_mm[in_valid]
-        rem_valid = removed[in_valid]
-        bin_idx = np.clip(
-            np.floor(r_valid / float(interval_mm)).astype(np.int64), 0, n_bins - 1
-        )
-        for b in range(n_bins):
-            mask_b = bin_idx == b
-            cnt = int(np.count_nonzero(mask_b))
-            counts[b] = cnt
-            if cnt > 0:
-                vals = rem_valid[mask_b]
-                means[b] = float(np.mean(vals))
-                stds[b] = float(np.std(vals))
-                mins[b] = float(np.min(vals))
-                maxs[b] = float(np.max(vals))
-
-    return RadialProfile(
-        r_centers_mm=r_centers_mm,
-        mean=means,
-        std=stds,
-        min=mins,
-        max=maxs,
-        counts=counts,
+    return bin_radial_samples(
+        r_mm,
+        removed,
+        wafer_radius_mm=wafer_radius_mm,
+        interval_mm=interval_mm,
+        edge_exclusion_mm=edge_exclusion_mm,
     )
 
 
@@ -244,15 +215,7 @@ def _run_target_radial_profile(
     dt_macro_s: float | None,
     initial_film_thickness_um: float,
 ) -> tuple[RadialProfile, float]:
-    modules: list[CoupledPhysicsModule]
-    if target == "etching":
-        modules = [EtchingModule(record_keyframes=False)]
-    elif target == "pre":
-        modules = [PREModule(record_keyframes=False)]
-    elif target == "charging":
-        modules = [ChargingModule(record_keyframes=False)]
-    else:
-        raise ValueError(f"Unsupported calibration target: {target!r}")
+    modules = [build_coupled_module(target, record_keyframes=False)]
 
     sim_res = run_simulation(
         recipe,
@@ -410,6 +373,7 @@ def run_sensitivity_analysis(
     dt_macro_s: float | None = None,
     initial_film_thickness_um: float = 0.0,
     pre_seed: int | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> SensitivityReport:
     """Perform One-at-a-Time (OAT) parameter sensitivity screening on training entries."""
     if n_workers < 1:
@@ -463,6 +427,8 @@ def run_sensitivity_analysis(
 
     if n_workers == 1:
         for _, _, _, cfg_lo, cfg_hi in probe_jobs:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             res_lo = _evaluate_dataset_worker(
                 train_entries,
                 cfg_lo,
@@ -486,34 +452,41 @@ def run_sensitivity_analysis(
             probe_results.append((res_lo, res_hi))
     else:
         with ProcessPoolExecutor(max_workers=n_workers) as pool:
-            futures = [
-                (
-                    pool.submit(
-                        _evaluate_dataset_worker,
-                        train_entries,
-                        cfg_lo,
-                        ctx.machine,
-                        target,
-                        normalization,
-                        ctx.edge_exclusion_mm,
-                        dt_macro_s,
-                        initial_film_thickness_um,
-                    ),
-                    pool.submit(
-                        _evaluate_dataset_worker,
-                        train_entries,
-                        cfg_hi,
-                        ctx.machine,
-                        target,
-                        normalization,
-                        ctx.edge_exclusion_mm,
-                        dt_macro_s,
-                        initial_film_thickness_um,
-                    ),
+            futures = []
+            for _, _, _, cfg_lo, cfg_hi in probe_jobs:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                futures.append(
+                    (
+                        pool.submit(
+                            _evaluate_dataset_worker,
+                            train_entries,
+                            cfg_lo,
+                            ctx.machine,
+                            target,
+                            normalization,
+                            ctx.edge_exclusion_mm,
+                            dt_macro_s,
+                            initial_film_thickness_um,
+                        ),
+                        pool.submit(
+                            _evaluate_dataset_worker,
+                            train_entries,
+                            cfg_hi,
+                            ctx.machine,
+                            target,
+                            normalization,
+                            ctx.edge_exclusion_mm,
+                            dt_macro_s,
+                            initial_film_thickness_um,
+                        ),
+                    )
                 )
-                for _, _, _, cfg_lo, cfg_hi in probe_jobs
-            ]
             for f_lo, f_hi in futures:
+                if cancel_event is not None and cancel_event.is_set():
+                    f_lo.cancel()
+                    f_hi.cancel()
+                    continue
                 probe_results.append((f_lo.result(), f_hi.result()))
 
     raw_items: list[ParameterSensitivity] = []
@@ -597,6 +570,7 @@ def run_calibration(
     seed: int = 42,
     pre_seed: int | None = None,
     progress_callback: Callable[[int, int, float], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> CalibrationResult:
     """Run multi-recipe DOE parameter calibration with Optuna (auto log-scale & multi-worker)."""
     if n_trials < 1:
@@ -689,6 +663,8 @@ def run_calibration(
 
     if n_workers == 1:
         for _ in range(n_trials):
+            if cancel_event is not None and cancel_event.is_set():
+                break
             trial, params, trial_cfg = _ask_trial_config()
             loss, _ = _evaluate_dataset_worker(
                 train_entries,
@@ -727,19 +703,31 @@ def run_calibration(
 
         with ProcessPoolExecutor(max_workers=n_workers) as pool:
             while submitted < n_trials and len(in_flight) < n_workers:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 _submit_next(pool)
             while in_flight:
+                if cancel_event is not None and cancel_event.is_set():
+                    for fut in list(in_flight):
+                        if fut.cancel():
+                            in_flight.pop(fut, None)
+                    if not in_flight:
+                        break
                 done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
                 for fut in done:
                     trial, params = in_flight.pop(fut)
                     loss, _ = fut.result()
                     _record_trial(trial, params, loss)
-                    if submitted < n_trials:
+                    if submitted < n_trials and not (
+                        cancel_event is not None and cancel_event.is_set()
+                    ):
                         _submit_next(pool)
 
-    best_params: dict[str, float] = {
-        spec.name: float(study.best_params[spec.name]) for spec in ctx.resolved_params
-    }
+    best_params: dict[str, float] = (
+        {spec.name: float(study.best_params[spec.name]) for spec in ctx.resolved_params}
+        if trial_history
+        else dict(ctx.baseline_params)
+    )
     best_eval_cfg = _make_trial_config(
         base_config, best_params, ctx, calibration_grid_resolution
     )

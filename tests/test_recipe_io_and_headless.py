@@ -23,8 +23,11 @@ from eos_sim.core.recipe_io import (
     format_legacy_recipe_text,
     load_legacy_recipe,
     load_machine_config_json,
+    load_recipe_bundle,
     load_recipe_json,
     parse_legacy_recipe_text,
+    parse_recipe_bytes,
+    parse_recipe_json_text,
     save_legacy_recipe_txt,
     save_machine_config_json,
     save_recipe_json,
@@ -379,3 +382,26 @@ class TestRecipeExportHelpers:
         assert loaded.recipe.name == "legacy_rt"
         assert loaded.machine_config.max_nozzle_speed_mms == pytest.approx(310.0)
         assert len(loaded.recipe.processes) == 3
+
+        # Unified load_recipe_bundle & in-memory parse_recipe_bytes / parse_recipe_json_text
+        json_text = serialize_recipe_json(recipe, machine_config=machine, sim_config=cfg)
+        json_path = tmp_path / "bundle.json"
+        json_path.write_text(json_text, encoding="utf-8")
+
+        from_json_text = parse_recipe_json_text(json_text)
+        from_json_path = load_recipe_bundle(json_path)
+        from_txt_path = load_recipe_bundle(txt_path)
+        assert from_json_text.recipe.name == from_json_path.recipe.name == recipe.name
+        assert from_txt_path.recipe.name == "legacy_rt"
+
+        bom_json_bytes = b"\xef\xbb\xbf" + json_text.encode("utf-8")
+        from_json_bytes = parse_recipe_bytes("uploaded.json", bom_json_bytes)
+        from_txt_bytes = parse_recipe_bytes("my_upload.txt", txt.encode("utf-8"))
+        csv_text = txt.replace(" = ", ",")
+        from_csv_bytes = parse_recipe_bytes("my_upload.csv", csv_text.encode("utf-8"))
+
+        assert from_json_bytes.recipe.name == recipe.name
+        assert from_json_bytes.sim_config.pre_defect_count == 5000
+        assert from_txt_bytes.recipe.name == "my_upload"
+        assert from_csv_bytes.recipe.name == "my_upload"
+        assert len(from_csv_bytes.recipe.processes) == 3

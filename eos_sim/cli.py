@@ -19,10 +19,10 @@ from eos_sim.calibration import (
 )
 from eos_sim.core.config import SimConfig
 from eos_sim.core.models import MachineConfig
+from eos_sim.core.recipe_io import load_recipe_bundle
 from eos_sim.reporting.batch import (
     BatchExportOptions,
     BatchRecipeInput,
-    load_recipe_bundle_from_path,
     run_batch_export,
     simulate_and_export_recipe,
 )
@@ -78,7 +78,8 @@ def _options_from_args(args: argparse.Namespace, *, max_workers: int = 1) -> Bat
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    recipe, loaded_machine, loaded_cfg = load_recipe_bundle_from_path(args.recipe)
+    bundle = load_recipe_bundle(args.recipe)
+    recipe, loaded_machine, loaded_cfg = bundle.recipe, bundle.machine_config, bundle.sim_config
     machine = _resolve_machine_override(args.machine) or loaded_machine
     sim_cfg = _load_sim_config_override(args.config) or loaded_cfg
     opts = _options_from_args(args, max_workers=1)
@@ -182,7 +183,8 @@ def _load_calibration_dataset(
             csv_path = Path(item["exp_csv"])
             if not csv_path.is_absolute():
                 csv_path = base_dir / csv_path
-            rec, rec_machine, rec_cfg = load_recipe_bundle_from_path(rec_path)
+            bundle = load_recipe_bundle(rec_path)
+            rec, rec_machine, rec_cfg = bundle.recipe, bundle.machine_config, bundle.sim_config
             r_arr, v_arr = parse_experimental_curve_csv(csv_path.read_text(encoding="utf-8-sig"))
             if first_machine is None:
                 first_machine = rec_machine
@@ -200,7 +202,8 @@ def _load_calibration_dataset(
                 )
             )
     elif args.recipe is not None and args.exp_csv is not None:
-        rec, rec_machine, rec_cfg = load_recipe_bundle_from_path(args.recipe)
+        bundle = load_recipe_bundle(args.recipe)
+        rec, rec_machine, rec_cfg = bundle.recipe, bundle.machine_config, bundle.sim_config
         r_arr, v_arr = parse_experimental_curve_csv(args.exp_csv.read_text(encoding="utf-8-sig"))
         first_machine = first_machine or rec_machine
         first_cfg = first_cfg or rec_cfg
